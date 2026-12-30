@@ -15,7 +15,7 @@ Peers learn relay addresses from an epoch topology. Both peers must load the sam
 There are two ways to load that topology:
 
 - **Signed manifest** (`--topology`): M-of-N directory signatures. This is the production trust path.
-- **Unsigned snapshot** (`--unsigned-topology`): the same `epoch_id`, `epoch_seed`, and relay list, without signatures. `nym-blind discover-topology` can build this snapshot from Nyx and from `nym-blind:` lines published by Nym nodes.
+- **Unsigned snapshot** (`--unsigned-topology`): the same `epoch_id`, `epoch_seed`, and relay list, without signatures. Automated live discovery from Nym nodes (`nym-blind discover-topology`) is experimental and is not active on mainnet yet.
 
 ## What you can do
 
@@ -127,6 +127,8 @@ ANNA_PEER="$(./target/release/nym-blind pubkey --key keys/anna.key.json)"
 Stop the relays with `pkill -x blind_relay`. The default relay identity is ephemeral, so a restart needs a newly signed topology.
 
 ## Discover an unsigned topology
+
+> **Experimental / upcoming.** Live discovery from Nym nodes does not produce a usable mainnet topology yet. It relies on active Nym node operators publishing `nym-blind:` announcements in their `description.toml`, which is not yet adopted on the network. We hope to enable live community discovery in the future as operators opt in. Until then, use a signed manifest (`--topology`) or a manually shared unsigned snapshot (`--unsigned-topology`) with your own relays.
 
 A relay prints an `Announce` line after `READY`. Paste that line into the Nym node's `description.toml` `details`. After enough bonded, active, high-score nodes publish unique announcements, build the snapshot:
 

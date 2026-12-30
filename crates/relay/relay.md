@@ -51,7 +51,7 @@ READY
 ```
 
 - Copy `Topology` into `sign-topology --relay ...` for a signed manifest.
-- Paste `Announce` into the Nym node's `description.toml` `details` if this relay should appear in `discover-topology`.
+- Paste `Announce` into the Nym node's `description.toml` `details` if this relay should appear in `discover-topology`. Live discovery from Nym nodes is experimental and is not usable on mainnet yet.
 
 The default identity is ephemeral. Nym keys stay in RAM, so the Nym address changes on the next start. If `--epoch-seed` is omitted, the seed is 32 bytes of `0x11`. The topology must use that same seed.
 
@@ -138,7 +138,7 @@ Start four relays with the same epoch seed, wait for `READY`, then either:
 
 1. Sign a manifest from the four `Topology` lines, or
 2. Write an unsigned JSON snapshot with the same epoch values and relay list, or
-3. Publish each `Announce` line on the matching Nym node and run `nym-blind discover-topology`.
+3. Experimental, not usable on live mainnet yet: publish each `Announce` line on the matching Nym node and run `nym-blind discover-topology`.
 
 An ephemeral relay needs a new topology entry after restart. A persistent relay can reuse the same address and `RelayId`.
 

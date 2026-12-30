@@ -1,5 +1,9 @@
 //! Deterministic, signature-less Nym discovery and Nyx epoch resolution.
 //!
+//! Live discovery from Nym nodes is experimental and is not usable on mainnet yet.
+//! It depends on operators publishing `nym-blind:` announcements, which is not yet
+//! adopted on the network.
+//!
 //! This module resolves a Nyx epoch from Tendermint RPC, scrapes `nym-blind:`
 //! announcements from Nym Node `description.details`, applies active-set / stake /
 //! performance filters, and builds [`EpochTopology::from_unsigned`] snapshots.
@@ -111,6 +115,8 @@ pub struct DiscoveryReport {
 }
 
 /// Resolve the current unsigned topology from live Nyx / Nym / Node Status endpoints.
+///
+/// Experimental: live mainnet discovery is not usable yet.
 pub async fn discover_unsigned_topology(
     config: &DiscoveryConfig,
 ) -> Result<DiscoveredTopology, SdkError> {
@@ -119,6 +125,8 @@ pub async fn discover_unsigned_topology(
 }
 
 /// Resolve the current unsigned topology using a caller-supplied HTTP client.
+///
+/// Experimental: live mainnet discovery is not usable yet.
 pub async fn discover_unsigned_topology_with(
     config: &DiscoveryConfig,
     http: &dyn DiscoveryHttp,
@@ -127,6 +135,8 @@ pub async fn discover_unsigned_topology_with(
 }
 
 /// Resolve live diagnostics and an optional unsigned topology.
+///
+/// Experimental: live mainnet discovery is not usable yet.
 pub async fn discover_unsigned_topology_report(
     config: &DiscoveryConfig,
 ) -> Result<DiscoveryReport, SdkError> {
@@ -135,6 +145,8 @@ pub async fn discover_unsigned_topology_report(
 }
 
 /// Resolve live diagnostics and an optional unsigned topology with a caller-supplied HTTP client.
+///
+/// Experimental: live mainnet discovery is not usable yet.
 pub async fn discover_unsigned_topology_report_with(
     config: &DiscoveryConfig,
     http: &dyn DiscoveryHttp,

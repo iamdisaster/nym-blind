@@ -29,7 +29,7 @@ Global flags, accepted before or after a subcommand:
 | `expose` | Publish a local TCP service behind a `PeerId` |
 | `forward` | Bind a local TCP port to a remote `PeerId` |
 | `relay` / `blind-relay` | Run a RAM-only blind relay |
-| `discover-topology` | Build an unsigned topology from Nyx and Nym announcements |
+| `discover-topology` | Experimental: build an unsigned topology from Nyx and Nym announcements. Not usable on live mainnet yet. |
 | `announce-line` | Print the `nym-blind:` line for `description.toml` |
 | `keygen` / `pubkey` | Create a keyfile, or print its public `PeerId` |
 | `sign-topology` / `merge-topology` / `verify-topology` | Create, merge, and check a signed manifest |
@@ -66,6 +66,8 @@ Unsigned JSON:
 Optional fields `pow_bucket_secs`, `initial_time_secs`, and `default_pow_bits` default to `60`, `0`, and `8`.
 
 ## Discover an unsigned topology
+
+> **Experimental / upcoming.** Live discovery from Nym nodes does not produce a usable mainnet topology yet. It relies on active Nym node operators publishing `nym-blind:` announcements in their `description.toml`, which is not yet adopted on the network. We hope to enable live community discovery in the future as operators opt in. Until then, use a signed manifest (`--topology`) or a manually shared unsigned snapshot (`--unsigned-topology`) with your own relays.
 
 Operators paste one announcement into the Nym node's `description.toml` `details`:
 
@@ -253,5 +255,5 @@ This starts 4 embedded relays, signs a 2-of-3 manifest, and checks a BLAKE3 echo
 | `pass --topology ... or --unsigned-topology` | Client commands need exactly one primary topology |
 | `remote peer is offline across all epoch rendezvous nodes` | The listener is down, or the two sides loaded different topologies. `--enable-wake` waits for a peer that starts shortly after. |
 | `topology manifest error` | Pinned authorities or signature count do not match the file |
-| discovery prints counters, then `no usable relays` | Directory fetch worked, but no eligible node published a unique `nym-blind:` line |
+| discovery prints counters, then `no usable relays` | Directory fetch worked, but no eligible node published a unique `nym-blind:` line. Live discovery is experimental and is not usable on mainnet yet. |
 | `--out-grace` outside the grace window | Omit `--out-grace`, or wait until Nyx is inside `grace_blocks` of the boundary |

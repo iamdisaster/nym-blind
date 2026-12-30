@@ -36,6 +36,8 @@ An unsigned file is not authenticated.
 
 ### Deterministic discovery
 
+> **Experimental / upcoming.** Live discovery from Nym nodes does not produce a usable mainnet topology yet. It relies on active Nym node operators publishing `nym-blind:` announcements in their `description.toml`, which is not yet adopted on the network. Until then, use a signed manifest or a manually shared unsigned snapshot.
+
 `nym-blind discover-topology` builds an unsigned snapshot from live data:
 
 1. Read the latest Nyx height and derive `epoch_id = latest_height / epoch_blocks`.

@@ -11,7 +11,7 @@ use nym_blind_sdk::{
     DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
 };
 
-/// Flags for deterministic unsigned topology discovery.
+/// Flags for experimental unsigned topology discovery. Not usable on live mainnet yet.
 #[derive(Debug, Args)]
 pub struct DiscoverTopologyArgs {
     /// Nyx Tendermint RPC URL (repeatable). Defaults to `https://rpc.nymtech.net`.

@@ -1,6 +1,6 @@
 # nym-blind-sdk
 
-`nym-blind-sdk` is the public Rust API for nym-blind-transport. It exposes authenticated streams, datagrams, multiplexed tunnels, embeddable relays, signed or unsigned topologies, and deterministic discovery.
+`nym-blind-sdk` is the public Rust API for nym-blind-transport. It exposes authenticated streams, datagrams, multiplexed tunnels, embeddable relays, signed or unsigned topologies, and experimental deterministic discovery. Live discovery from Nym nodes is not usable on mainnet yet.
 
 CLI usage lives in [`../nym-blind-cli/cli.md`](../nym-blind-cli/cli.md). Architecture lives in [`../../nym-blind.md`](../../nym-blind.md).
 
@@ -129,6 +129,8 @@ The grace `epoch_id` must differ from the primary epoch.
 
 ## Discovery
 
+> **Experimental / upcoming.** Live discovery from Nym nodes does not produce a usable mainnet topology yet. It relies on active Nym node operators publishing `nym-blind:` announcements in their `description.toml`, which is not yet adopted on the network. We hope to enable live community discovery in the future as operators opt in. Until then, load a signed manifest or a manually shared unsigned snapshot.
+
 ```rust,no_run
 use nym_blind_sdk::{discover_unsigned_topology_report, DiscoveryConfig, SdkError};
 
@@ -209,7 +211,7 @@ async fn main() -> Result<(), SdkError> {
 | `Config` | Missing topology, bad hex id, or identical grace epoch |
 | `Keyfile` | Missing, unreadable, or invalid identity file |
 | `Manifest` | Signed topology parse or quorum failure |
-| `Discovery` | Nyx, directory, or empty announcement set |
+| `Discovery` | Nyx, directory, or empty announcement set. Live mainnet currently has no adopted `nym-blind:` announcements. |
 | `PeerOffline` | Peer missing on all HRW relays and wake fallback is disabled |
 | `Timeout` | Handshake, relay control, or wake wait expired |
 | `Mixnet` | Nym bootstrap or gateway failure |

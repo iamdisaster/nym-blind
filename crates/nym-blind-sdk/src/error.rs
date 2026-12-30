@@ -47,7 +47,7 @@ pub enum SdkError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 
-    /// Nyx epoch resolution or Nym node discovery failed.
+    /// Nyx epoch resolution or Nym node discovery failed. Live discovery is experimental.
     #[error("discovery error: {0}")]
     Discovery(String),
 }

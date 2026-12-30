@@ -61,7 +61,7 @@ enum Command {
     MergeTopology(MergeTopologyArgs),
     /// Inspect and M-of-N verify a SignedTopologyManifest JSON (prints canonical BLAKE3 fingerprint).
     VerifyTopology(VerifyTopologyArgs),
-    /// Discover a deterministic unsigned topology from Nyx epochs and Nym Node announcements.
+    /// Experimental: discover an unsigned topology from Nyx epochs and Nym Node announcements. Not usable on live mainnet yet.
     #[command(visible_alias = "discover")]
     DiscoverTopology(DiscoverTopologyArgs),
     /// Print the `nym-blind:<relay_id>=<nym_addr>` line for a Nym Node `description.toml`.
