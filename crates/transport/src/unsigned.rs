@@ -98,9 +98,44 @@ impl UnsignedTopologySnapshot {
     }
 }
 
+impl UnsignedTopologySnapshot {
+    /// Build a snapshot from an already-constructed [`EpochTopology`].
+    pub fn from_topology(topology: &EpochTopology) -> Self {
+        Self {
+            epoch_id: topology.epoch_id(),
+            epoch_seed: hex::encode(topology.epoch_seed().as_bytes()),
+            relays: topology
+                .relays()
+                .iter()
+                .map(|relay| UnsignedRelayEntry {
+                    relay_id: relay.relay_id.to_string(),
+                    address: relay.address.as_str().to_string(),
+                })
+                .collect(),
+            pow_bucket_secs: topology.pow_bucket_secs(),
+            initial_time_secs: topology.initial_time_secs(),
+            default_pow_bits: topology.default_pow_bits(),
+        }
+    }
+
+    /// Serialize this snapshot as pretty-printed JSON accepted by `--unsigned-topology`.
+    pub fn to_json_pretty(&self) -> Result<String, TransportError> {
+        serde_json::to_string_pretty(self).map_err(|e| {
+            TransportError::InvalidTopologyOwned(format!(
+                "unsigned topology JSON serialization failed: {e}"
+            ))
+        })
+    }
+}
+
 /// Load an unsigned topology JSON file and construct an [`EpochTopology`].
 pub fn load_unsigned_topology_json(json: &str) -> Result<EpochTopology, TransportError> {
     UnsignedTopologySnapshot::from_json(json)?.into_topology()
+}
+
+/// Serialize an [`EpochTopology`] as unsigned JSON accepted by `--unsigned-topology`.
+pub fn unsigned_topology_to_json(topology: &EpochTopology) -> Result<String, TransportError> {
+    UnsignedTopologySnapshot::from_topology(topology).to_json_pretty()
 }
 
 fn decode_32_hex(input: &str, field: &str) -> Result<[u8; 32], TransportError> {
@@ -147,5 +182,26 @@ mod tests {
             }}"#
         );
         assert!(load_unsigned_topology_json(&signedish).is_err());
+    }
+
+    #[test]
+    fn unsigned_topology_to_json_roundtrips_through_loader() {
+        let relays = vec![crate::topology::RelayDescriptor {
+            relay_id: RelayId::from_bytes([0x11; 32]),
+            address: mixnet_adapter::MixnetAddress::new("nym-unsigned.example"),
+        }];
+        let topo = EpochTopology::from_unsigned_with_defaults(
+            4,
+            EpochSeed::from_bytes([0x42; 32]),
+            relays,
+        )
+        .expect("unsigned");
+        let json = unsigned_topology_to_json(&topo).expect("json");
+        let loaded = load_unsigned_topology_json(&json).expect("reload");
+        assert_eq!(loaded.epoch_id(), 4);
+        assert_eq!(loaded.epoch_seed(), topo.epoch_seed());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.pow_bucket_secs(), DEFAULT_UNSIGNED_POW_BUCKET_SECS);
+        assert_eq!(loaded.default_pow_bits(), DEFAULT_UNSIGNED_POW_BITS);
     }
 }

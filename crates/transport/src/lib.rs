@@ -38,4 +38,7 @@ pub use topology::{
     EpochTopology, RelayDescriptor, DEFAULT_UNSIGNED_INITIAL_TIME_SECS, DEFAULT_UNSIGNED_POW_BITS,
     DEFAULT_UNSIGNED_POW_BUCKET_SECS,
 };
-pub use unsigned::{load_unsigned_topology_json, UnsignedRelayEntry, UnsignedTopologySnapshot};
+pub use unsigned::{
+    load_unsigned_topology_json, unsigned_topology_to_json, UnsignedRelayEntry,
+    UnsignedTopologySnapshot,
+};
