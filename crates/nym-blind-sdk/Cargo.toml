@@ -8,12 +8,16 @@ description = "Ergonomic Rust SDK for mutually anonymous P2P streams, datagrams,
 readme = "sdk.md"
 
 [dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+bs58 = "0.5"
 bytes.workspace = true
 core-crypto.workspace = true
 hex.workspace = true
 mixnet-adapter.workspace = true
 rand.workspace = true
 relay.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

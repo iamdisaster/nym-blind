@@ -4,6 +4,9 @@
 
 use clap::{Parser, Subcommand};
 use nym_blind_cli::commands::{cmd_dial, cmd_listen, DialArgs, ListenArgs};
+use nym_blind_cli::discover::{
+    cmd_announce_line, cmd_discover_topology, AnnounceLineArgs, DiscoverTopologyArgs,
+};
 use nym_blind_cli::live_smoke::{run_live_smoke, LiveSmokeArgs};
 use nym_blind_cli::nym_mode::{resolve_nym_mode, CliNymMode};
 use nym_blind_cli::offline::{
@@ -58,6 +61,11 @@ enum Command {
     MergeTopology(MergeTopologyArgs),
     /// Inspect and M-of-N verify a SignedTopologyManifest JSON (prints canonical BLAKE3 fingerprint).
     VerifyTopology(VerifyTopologyArgs),
+    /// Discover a deterministic unsigned topology from Nyx epochs and Nym Node announcements.
+    #[command(visible_alias = "discover")]
+    DiscoverTopology(DiscoverTopologyArgs),
+    /// Print the `nym-blind:<relay_id>=<nym_addr>` line for a Nym Node `description.toml`.
+    AnnounceLine(AnnounceLineArgs),
 }
 
 #[tokio::main]
@@ -104,6 +112,8 @@ async fn main() {
         Command::SignTopology(args) => cmd_sign_topology(args),
         Command::MergeTopology(args) => cmd_merge_topology(args),
         Command::VerifyTopology(args) => cmd_verify_topology(args),
+        Command::DiscoverTopology(args) => cmd_discover_topology(args).await,
+        Command::AnnounceLine(args) => cmd_announce_line(args),
     };
 
     if let Err(err) = result {
@@ -308,5 +318,45 @@ mod tests {
             "unsigned.json",
         ]);
         assert!(both.is_err());
+    }
+
+    #[test]
+    fn cli_discover_topology_and_announce_line_flags_parse() {
+        let discover = Cli::try_parse_from([
+            "nym-blind",
+            "discover-topology",
+            "--out",
+            "unsigned.json",
+            "--out-grace",
+            "grace.json",
+        ]);
+        assert!(discover.is_ok());
+        if let Ok(Cli {
+            command: Command::DiscoverTopology(args),
+            ..
+        }) = discover
+        {
+            assert_eq!(
+                args.out.as_deref(),
+                Some(std::path::Path::new("unsigned.json"))
+            );
+            assert_eq!(
+                args.out_grace.as_deref(),
+                Some(std::path::Path::new("grace.json"))
+            );
+        }
+
+        let alias = Cli::try_parse_from(["nym-blind", "discover"]);
+        assert!(alias.is_ok());
+
+        let announce = Cli::try_parse_from([
+            "nym-blind",
+            "announce-line",
+            "--relay-id",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "--nym-address",
+            "id.enc@gw",
+        ]);
+        assert!(announce.is_ok());
     }
 }

@@ -4,6 +4,7 @@
 
 pub mod cli_util;
 pub mod commands;
+pub mod discover;
 pub mod keyfile;
 pub mod live_smoke;
 pub mod nym_mode;

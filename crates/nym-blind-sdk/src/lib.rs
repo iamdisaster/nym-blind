@@ -25,6 +25,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![warn(missing_docs)]
 
+pub mod discovery;
 mod error;
 mod keyfile;
 mod manifest;
@@ -33,6 +34,12 @@ mod node;
 
 pub use bytes::Bytes;
 pub use core_crypto::{BlindedPeerId, EpochSeed, IdentityKeypair, PeerId, RelayId};
+pub use discovery::{
+    discover_unsigned_topology, discover_unsigned_topology_with, format_announce_line,
+    parse_nym_blind_announcement, DiscoveredTopology, DiscoveryConfig, DiscoveryError,
+    DiscoveryHttp, DiscoveryMetadata, MapDiscoveryHttp, ReqwestDiscoveryHttp, DEFAULT_EPOCH_BLOCKS,
+    DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
+};
 pub use error::SdkError;
 pub use keyfile::{
     load_keyfile, load_or_generate_keyfile, parse_peer_id_hex, parse_relay_id_hex, save_keyfile,
@@ -45,7 +52,9 @@ pub use manifest::{
 pub use mixnet_adapter::{MixnetError, NymMixnetMode};
 pub use node::{BlindListener, BlindNode, BlindNodeBuilder};
 pub use relay::{BlindRelayNode, BlindRelayNodeBuilder, RelayConfig, RelayStats};
-pub use transport::{load_unsigned_topology_json, UnsignedTopologySnapshot};
+pub use transport::{
+    load_unsigned_topology_json, unsigned_topology_to_json, UnsignedTopologySnapshot,
+};
 pub use transport::{
     ActiveRelaySnapshot, AuthoritySignature, BlindStream, BlindStreamHandle, EpochTopology,
     ManifestRelayEntry, RecoveryProfile, RelayDescriptor, SessionStats as SessionMetrics,

@@ -46,6 +46,10 @@ pub enum SdkError {
     /// Standard operating-system or async stream I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+
+    /// Nyx epoch resolution or Nym node discovery failed.
+    #[error("discovery error: {0}")]
+    Discovery(String),
 }
 
 impl From<core_crypto::CryptoError> for SdkError {
