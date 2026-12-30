@@ -11,6 +11,8 @@
 3. [10-Line Quickstart (Listener & Dialer)](#3-10-line-quickstart-listener--dialer)
 4. [Identity & `0600` Keyfile Management](#4-identity--0600-keyfile-management)
 5. [Off-Chain M-of-N Signed `EpochTopology` Manifests](#5-off-chain-m-of-n-signed-epochtopology-manifests)
+   - [Unsigned topology snapshots](#51-unsigned-topology-snapshots)
+   - [Dual-epoch grace window](#52-dual-epoch-grace-window)
 6. [Configuring `BlindNode` (`BlindNodeBuilder` Reference)](#6-configuring-blindnode-blindnodebuilder-reference)
    - [Runtime Nym Modes (`NymMixnetMode`)](#61-runtime-nym-modes-nymmixnetmode)
    - [Traffic Shaping Profiles (`TrafficProfile`)](#62-traffic-shaping-profiles-trafficprofile)
@@ -81,6 +83,10 @@ use nym_blind_sdk::{
     AuthoritySignature, ManifestRelayEntry, DEFAULT_RENDEZVOUS_K,
     create_signed_manifest, load_manifest, save_manifest,
     verify_manifest, verify_manifest_file, relay_descriptor,
+    // Unsigned topology helpers
+    UnsignedTopologySnapshot, load_unsigned_topology_json,
+    DEFAULT_UNSIGNED_POW_BUCKET_SECS, DEFAULT_UNSIGNED_POW_BITS,
+    DEFAULT_UNSIGNED_INITIAL_TIME_SECS,
     // Telemetry & unified error
     ActiveRelaySnapshot, SessionMetrics, SessionStats, SdkError, Bytes,
     // Credit-flow-controlled stream multiplexer
@@ -257,11 +263,65 @@ fn build_and_verify_2_of_3_manifest() -> Result<(), SdkError> {
 
 > **Security Tip:** Always pass `.trust_authorities(pinned_pubkeys)` (and optionally `.min_threshold(M)`) to `BlindNode::builder()` in production. When `trust_authorities` is empty, `verify_manifest` checks the quorum against the authority set declared inside the manifest itself, so a self-signed manifest can pass.
 
+### 5.1 Unsigned topology snapshots
+
+`EpochTopology::from_unsigned(...)` builds the same structural topology without M-of-N signatures. `from_unsigned_with_defaults(...)` applies `DEFAULT_UNSIGNED_POW_BUCKET_SECS = 60`, `DEFAULT_UNSIGNED_INITIAL_TIME_SECS = 0`, and `DEFAULT_UNSIGNED_POW_BITS = 8`. `load_unsigned_topology_json` parses the JSON snapshot used by the CLI `--unsigned-topology` flag.
+
+```rust,no_run
+use nym_blind_sdk::{
+    load_unsigned_topology_json, relay_descriptor, BlindNode, EpochSeed, EpochTopology,
+    RelayId, SdkError,
+};
+
+fn load_unsigned() -> Result<EpochTopology, SdkError> {
+    let json = std::fs::read_to_string("unsigned_topology.json")
+        .map_err(SdkError::Io)?;
+    Ok(load_unsigned_topology_json(&json)?)
+}
+
+fn build_unsigned() -> Result<EpochTopology, SdkError> {
+    let relays = vec![
+        relay_descriptor(RelayId::from_bytes([0x01; 32]), "<nym-relay-1-base58-addr>"),
+        relay_descriptor(RelayId::from_bytes([0x02; 32]), "<nym-relay-2-base58-addr>"),
+        relay_descriptor(RelayId::from_bytes([0x03; 32]), "<nym-relay-3-base58-addr>"),
+        relay_descriptor(RelayId::from_bytes([0x04; 32]), "<nym-relay-4-base58-addr>"),
+    ];
+    Ok(EpochTopology::from_unsigned_with_defaults(
+        1,
+        EpochSeed::from_bytes([0x11; 32]),
+        relays,
+    )?)
+}
+
+async fn start_unsigned(topology: EpochTopology) -> Result<(), SdkError> {
+    let node = BlindNode::builder()
+        .unsigned_topology(topology)
+        .build()
+        .await?;
+    node.shutdown().await
+}
+```
+
+Unsigned JSON requires `epoch_id`, a 64-hex `epoch_seed`, and `relays[{relay_id, address}]`. Unknown fields are rejected, so a signed manifest cannot be loaded on this path. This path does **not** authenticate the relay set. Keep signed manifests as the production trust path.
+
+### 5.2 Dual-epoch grace window
+
+During a cutover, supply a second topology whose `epoch_id` differs from the primary epoch:
+
+```rust,ignore
+BlindNode::builder()
+    .unsigned_topology(primary)
+    .grace_topology(previous)
+    .grace_expires_at_unix_secs(grace_until)
+```
+
+Listen opens intro and wake slots on both epochs. Dial tries the primary epoch first and falls back to the grace topology on `PeerOffline` or timeout. After `grace_expires_at_unix_secs`, the grace topology is ignored. Relays accept the previous epoch with `BlindRelayNodeBuilder::grace_epoch(epoch_id, epoch_seed, until)`.
+
 ---
 
 ## 6. Configuring `BlindNode` (`BlindNodeBuilder` Reference)
 
-`BlindNode::builder()` validates configuration and M-of-N topology signatures before connecting ephemeral Nym mixnet gateway clients.
+`BlindNode::builder()` validates configuration and, on the signed path, M-of-N topology signatures before connecting ephemeral Nym mixnet gateway clients.
 
 ### Complete `BlindNodeBuilder` Method Reference
 
@@ -273,6 +333,9 @@ fn build_and_verify_2_of_3_manifest() -> Result<(), SdkError> {
 | `.topology_file(path)` | *Required*\* | Loads and M-of-N verifies a `SignedTopologyManifest` JSON file. |
 | `.topology_manifest(m)` | *Required*\* | Verifies an in-memory `SignedTopologyManifest`. |
 | `.verified_topology(t)` | *Required*\* | Uses a pre-verified `EpochTopology`. |
+| `.unsigned_topology(t)` | *Required*\* | Uses an `EpochTopology` built with `from_unsigned`. Does not verify M-of-N signatures. |
+| `.grace_topology(t)` | `None` | Accepts a second epoch topology during cutover. Its `epoch_id` must differ from the primary epoch. |
+| `.grace_expires_at_unix_secs(ts)` | `None` | Unix timestamp after which `.grace_topology(...)` is ignored. |
 | `.trust_authorities(pks)` | `[]` (self-quorum) | Pins trusted Ed25519 authority `PeerId`s for root-of-trust verification. |
 | `.min_threshold(m)` | `manifest.threshold_m` | Minimum valid signatures required from pinned `trust_authorities`. Ignored when `trust_authorities` is empty. |
 | `.nym_mode(mode)` | `NymMixnetMode::NymDefault` | Selects stock Nym production anonymity vs. local dev fast mode. |
@@ -284,7 +347,7 @@ fn build_and_verify_2_of_3_manifest() -> Result<(), SdkError> {
 | `.preferred_gateway(gw)` | `None` | Optional Nym gateway base58 identity. When set, every pool client calls `request_gateway` and connects to that gateway. |
 | `.transport_config(cfg)` | `TransportConfig::default()` | Escape hatch for advanced ARQ, SURB, Hop-Scotch, and buffer tuning. |
 
-*\*Exactly one of `.topology_file(...)`, `.topology_manifest(...)`, or `.verified_topology(...)` must be provided.*
+*\*Exactly one of `.topology_file(...)`, `.topology_manifest(...)`, `.verified_topology(...)`, or `.unsigned_topology(...)` must be provided.*
 
 ---
 
@@ -835,7 +898,7 @@ Every fallible API in `nym-blind-sdk` returns `Result<T, SdkError>` (except `Mux
 
 | `SdkError` Variant | Retryable? | Cause & Recommended Handling |
 |---|---|---|
-| `SdkError::Config(msg)` | No | Missing `.topology_*()`, invalid `TrafficProfile` interval, or malformed hex ID. Fix builder inputs. |
+| `SdkError::Config(msg)` | No | Missing topology source, identical primary/grace `epoch_id`, invalid `TrafficProfile` interval, or malformed hex ID. Fix builder inputs. |
 | `SdkError::Keyfile(msg)` | No | Missing file, permission error, invalid hex seed, torsion Ed25519 point, or mismatched `peer_id`. |
 | `SdkError::Manifest(msg)` | No (until refreshed) | JSON parse failure, unknown/duplicate signer, tampered relay list, or quorum $< M$. Fetch a valid signed manifest. |
 | `SdkError::Crypto(msg)` | No | Ed25519/Noise AEAD verification failure or PoW iteration cap exceeded. |
@@ -870,7 +933,7 @@ Build all 11 runnable examples at once with `cargo build -p nym-blind-sdk --exam
 ## 12. Production Checklist & Operational Best Practices
 
 1. **Always Use `NymMixnetMode::NymDefault` in Production:** Reserve `NymMixnetMode::NymDevelopment` strictly for local multi-process laptop/CI testing where 6–10 Nym clients share one host.
-2. **Pin Trusted Directory Authorities:** Always configure `.trust_authorities(pinned_authority_pubkeys)` and `.min_threshold(M)` on `BlindNode::builder()` so manifests are verified against an immutable root of trust.
+2. **Pin Trusted Directory Authorities:** Always configure `.trust_authorities(pinned_authority_pubkeys)` and `.min_threshold(M)` on `BlindNode::builder()` so manifests are verified against an immutable root of trust. Treat `.unsigned_topology(...)` as an explicit unauthenticated path, not as a replacement for signed manifests.
 3. **Ensure $\ge 4$ Relays ($\ge 6$ Recommended) in `EpochTopology`:** `4` relays guarantee strict `Tx ∩ Rx = ∅` disjoint split paths (`2 Tx` + `2 Rx`); `6+` relays additionally provide spare disjoint relays for zero-downtime Make-Before-Break Hop-Scotch rotation and mid-stream dead-relay failover.
 4. **Match `RecoveryProfile` to Your Workload:**
    - Interactive tunnels / SSH / RPC over `ElasticBulk` $\rightarrow$ `RecoveryProfile::Interactive`.

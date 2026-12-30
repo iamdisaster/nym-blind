@@ -1,8 +1,8 @@
 # nym-blind-transport
 
-Anonymous P2P streams and TCP tunnels over the Nym mixnet. Connect by PeerId and a signed relay topology.
+Anonymous P2P streams and TCP tunnels over the Nym mixnet. Connect by PeerId and a relay topology.
 
-`nym-blind-transport` is a peer-to-peer overlay on the live Nym mixnet. Two parties connect by Ed25519 `PeerId` and a signed topology of blind relays. Neither side publishes its own Nym address, and neither side needs the other side's IP address.
+`nym-blind-transport` is a peer-to-peer overlay on the live Nym mixnet. Two parties connect by Ed25519 `PeerId` and a topology of blind relays. The production trust path is an M-of-N signed manifest. An explicit unsigned JSON snapshot can load the same epoch parameters without directory signatures. Neither side publishes its own Nym address, and neither side needs the other side's IP address.
 
 The public library is `nym-blind-sdk`. The command-line tools are `nym-blind`, `blind_relay`, `keygen`, `sign_topology`, `merge_topology`, and `verify_topology`.
 
@@ -12,7 +12,7 @@ The public library is `nym-blind-sdk`. The command-line tools are `nym-blind`, `
 Peer A  →  Nym mixnet  →  blind relay  →  Nym mixnet / SURB  →  Peer B
 ```
 
-Peers learn relay addresses from an off-chain M-of-N signed topology. A usable topology lists at least 4 relays. Both peers must load the same topology.
+Peers learn relay addresses from an epoch topology. The production path is an off-chain M-of-N signed manifest loaded with `--topology`. An unsigned snapshot loaded with `--unsigned-topology` carries the same `epoch_id`, `epoch_seed`, and relay list, but it is not authenticated by directory signatures. A usable topology lists at least 4 relays. Both peers must load the same topology. During an epoch cutover, clients and relays can also accept a previous grace topology until `--grace-until`.
 
 Each peer is identified by a 64-hex `PeerId`. Discovery uses epoch-blinded peer ids and local HRW rendezvous on the relays. There is no directory server and no DHT.
 
@@ -133,9 +133,24 @@ pkill -x blind_relay
 
 The default relay identity is ephemeral. After the relays restart, sign a new topology from the new relay logs and use that new file.
 
+## Unsigned topology
+
+`--unsigned-topology` loads a JSON snapshot with `epoch_id`, `epoch_seed`, and `relays`. Optional PoW fields default to `pow_bucket_secs = 60`, `initial_time_secs = 0`, and `default_pow_bits = 8`. Unknown fields are rejected, so a signed manifest cannot be loaded on this path. Pass exactly one of `--topology` or `--unsigned-topology`.
+
+```bash
+./target/release/nym-blind listen \
+  --key keys/anna.key.json \
+  --unsigned-topology unsigned_topology.json \
+  --mode echo
+```
+
+Unsigned loading does not verify M-of-N signatures. Anyone who can replace the file can change the relay set. Keep signed manifests as the production trust path.
+
+During a cutover, add `--grace-topology` or `--grace-unsigned-topology`, plus `--grace-until <UNIX_SECS>` if the previous epoch should expire. The grace `epoch_id` must differ from the primary epoch.
+
 ## Limits
 
-The mixnet hides the client IP from the other peer and from the relays. The Nym entry gateway still sees the client IP. A reused `PeerId` remains an identifier. Pin the topology authorities before trusting a manifest. An empty authority list accepts the authority set written inside the manifest itself.
+The mixnet hides the client IP from the other peer and from the relays. The Nym entry gateway still sees the client IP. A reused `PeerId` remains an identifier. Pin the topology authorities before trusting a manifest. An empty authority list accepts the authority set written inside the manifest itself. An unsigned topology file is not authenticated.
 
 This overlay carries a live session. A wake capsule can wait for a peer that comes back shortly. It does not store application messages for later delivery. Mixnet delay is measured in seconds.
 

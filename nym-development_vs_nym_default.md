@@ -12,7 +12,7 @@ Both modes:
 - route Sphinx packets through mix hops
 - send with anonymous SURB replies
 - keep the overlay path: peer, Nym, blind relay, SURB, peer
-- use the same signed topology, `PeerId`, and `Noise_IK` session
+- use the same epoch topology, `PeerId`, and `Noise_IK` session
 
 A client in one mode can talk to a peer or relay in the other mode. The mode is a local client setting. It is not written into the topology.
 
@@ -72,6 +72,7 @@ The CLI default is `nym-default`. An explicit flag wins over the environment:
 
 ```bash
 ./target/release/nym-blind --nym-mode nym-default listen --topology live_topology.json --key keys/anna.key.json
+./target/release/nym-blind --nym-mode nym-default listen --unsigned-topology unsigned_topology.json --key keys/anna.key.json
 ./target/release/blind_relay --nym-mode nym-development
 ```
 

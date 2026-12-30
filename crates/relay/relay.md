@@ -12,7 +12,7 @@ A blind relay is a forwarding node between two peers. Peers do not send session 
 Peer A  →  Nym mixnet  →  blind relay  →  Nym mixnet / SURB  →  Peer B
 ```
 
-The relay connects to the live Nym mixnet as its own Nym client and publishes a Nym address. Peers learn that address from a signed epoch topology. They open a channel on the relay and send fixed-size cells through it.
+The relay connects to the live Nym mixnet as its own Nym client and publishes a Nym address. Peers learn that address from an epoch topology. The production path is a signed manifest. An unsigned JSON snapshot can carry the same relay list without directory signatures. Peers open a channel on the relay and send fixed-size cells through it.
 
 The relay is blind in these specific ways:
 
@@ -190,7 +190,13 @@ Rules:
 | Option | Default | Meaning |
 |---|---|---|
 | `--from-config <PATH>` | none | Load relay settings from JSON. |
-| `--topology <PATH>` | none | Verify a signed `topology.json` and automatically synchronize `epoch_id`, `epoch_seed`, `pow_bucket_secs`, and `pow_base_bits` (also validates the relay's connected Nym address if listed). |
+| `--topology <PATH>` | none | Verify a signed `topology.json` and automatically synchronize `epoch_id`, `epoch_seed`, `pow_bucket_secs`, and `pow_base_bits` (also validates the relay's connected Nym address if listed). Conflicts with `--unsigned-topology`. |
+| `--unsigned-topology <PATH>` | none | Load an unsigned epoch JSON snapshot and synchronize the same parameters without verifying M-of-N signatures. Still checks this relay's live Nym address against the file. |
+| `--grace-topology <PATH>` | none | Signed topology whose epoch is accepted as the grace epoch during cutover. |
+| `--grace-unsigned-topology <PATH>` | none | Unsigned topology whose epoch is accepted as the grace epoch. Conflicts with `--grace-topology`. |
+| `--grace-epoch-id <U64>` | from grace topology | Grace epoch identifier accepted alongside the primary epoch. |
+| `--grace-epoch-seed <64-HEX>` | from grace topology | 64-char hex seed for the grace epoch. |
+| `--grace-until <UNIX_SECS>` | none | Unix timestamp after which the grace epoch is rejected. |
 | `--trust-authority <64-HEX>` | manifest self-quorum | Pinned trusted authority pubkey when `--topology` is set (repeatable). |
 | `--min-threshold <USIZE>` | `manifest.threshold_m` | Minimum authority quorum required when `--trust-authority` is set. |
 | `--relay-id <64-HEX>` | random, or stored id when persistent | Overlay `RelayId` (refuses to overwrite an existing `blind_relay_id` unless `--force-relay-id` is set). |
@@ -209,7 +215,7 @@ Rules:
 
 ## How to put relays into a topology
 
-Peers do not discover relays by themselves. After each relay prints `READY`, copy its `Topology` line into a signed manifest.
+Peers do not discover relays by themselves. After each relay prints `READY`, copy its `Topology` line into a signed manifest, or into an unsigned JSON snapshot if you are using `--unsigned-topology`.
 
 Start four relays with the same epoch seed:
 
@@ -223,6 +229,23 @@ EPOCH_SEED="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
 ```
 
 Wait until each log contains `READY`. Then sign a topology that lists those four `--relay <id>=<address>` values, using the same `--epoch-id` and `--epoch-seed`.
+
+An unsigned snapshot uses the same epoch values and relay list, without signatures:
+
+```json
+{
+  "epoch_id": 1,
+  "epoch_seed": "<same 64-hex EPOCH_SEED>",
+  "relays": [
+    { "relay_id": "<RID1>", "address": "<ADDR1>" },
+    { "relay_id": "<RID2>", "address": "<ADDR2>" },
+    { "relay_id": "<RID3>", "address": "<ADDR3>" },
+    { "relay_id": "<RID4>", "address": "<ADDR4>" }
+  ]
+}
+```
+
+Start a relay against that file with `--unsigned-topology unsigned_topology.json`. Optional PoW fields default to `pow_bucket_secs = 60`, `initial_time_secs = 0`, and `default_pow_bits = 8`. This path does not authenticate the file. During a cutover, pass `--grace-topology` or `--grace-unsigned-topology` so the previous epoch stays accepted until `--grace-until`.
 
 If a relay was started without `--epoch-seed`, it used the default seed of 64 hex `1` characters. The topology must use that same seed.
 
@@ -310,5 +333,6 @@ relay_descriptor(relay.relay_id(), relay.public_nym_address())
 | `No such file or directory` for `./target/release/blind_relay` | The shell is not in the repository root, or the release binary has not been built with `-p relay`. |
 | The relay never prints `READY` | The host needs outbound access to the live Nym mixnet. |
 | Peers cannot use the relay | The topology must list the current `RelayId` and Nym address, and must use the same `epoch_id` and `epoch_seed`. |
+| `--unsigned-topology` rejects the file | The JSON must contain `epoch_id`, `epoch_seed`, and `relays`. Signed-manifest fields such as `signatures` are rejected. |
 | The Nym address changed after restart | The relay was started in ephemeral mode. Use `--identity persistent` and the same `--storage-dir`. |
 | `storage_dir requires identity 'persistent'` | `--storage-dir` was set while the identity was ephemeral. |

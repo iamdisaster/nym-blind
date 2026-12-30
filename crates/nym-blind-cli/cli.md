@@ -2,7 +2,7 @@
 
 This guide lives at `crates/nym-blind-cli/cli.md`. `nym-blind` (`crates/nym-blind-cli`) is the production command-line interface for **`nym-blind-transport`** (`v1.0.0`), built as a thin wrapper on top of [`nym-blind-sdk`](../nym-blind-sdk/sdk.md) and running 100% on the live [Nym mixnet](https://nymtech.net/) (`nym-sdk 4.0`). The standard relay daemon `blind_relay` is built from `crates/relay`.
 
-It lets you operate standalone RAM-only **Blind Relays**, manage **Ed25519 identities** and **off-chain M-of-N signed `EpochTopology` manifests**, exchange **files / messages / stdio streams**, and **expose or forward any unmodified TCP application** (OpenSSH, HTTP/HTTPS, `git`, PostgreSQL, Redis, chat) mutually anonymously over a single multiplexed `BlindStream`.
+It lets you operate standalone RAM-only **Blind Relays**, manage **Ed25519 identities**, load **off-chain M-of-N signed `EpochTopology` manifests** or an explicit **unsigned topology JSON**, exchange **files / messages / stdio streams**, and **expose or forward any unmodified TCP application** (OpenSSH, HTTP/HTTPS, `git`, PostgreSQL, Redis, chat) mutually anonymously over a single multiplexed `BlindStream`.
 
 ---
 
@@ -15,6 +15,7 @@ It lets you operate standalone RAM-only **Blind Relays**, manage **Ed25519 ident
    - [`keygen` — Generate Ed25519 Identity / Authority Keys](#41-keygen--generate-ed25519-identity--authority-keys)
    - [`sign-topology` — Create or Co-Sign M-of-N Topology Manifests](#42-sign-topology--create-or-co-sign-m-of-n-topology-manifests)
    - [`pubkey`, `merge-topology` & `verify-topology`](#42b-pubkey-merge-topology--verify-topology--multi-operator-ceremony-tools)
+   - [Unsigned topology JSON & dual-epoch grace](#42c-unsigned-topology-json--dual-epoch-grace)
    - [`blind_relay` — Run a RAM-Only Blind Relay Node](#43-blind_relay--run-a-ram-only-blind-relay-node)
    - [`listen` — Accept Incoming `BlindStream` Connections](#44-listen--accept-incoming-blindstream-connections)
    - [`dial` — Connect to a Remote `PeerId` & Stream Data](#45-dial--connect-to-a-remote-peerid--stream-data)
@@ -45,7 +46,7 @@ It lets you operate standalone RAM-only **Blind Relays**, manage **Ed25519 ident
 | `merge_topology` | Offline utility | Merges parallel authority signatures that share one canonical topology body. `nym-blind merge-topology` runs the same tool. |
 | `verify_topology` | Offline utility | Inspects and M-of-N verifies a manifest, and prints its canonical BLAKE3 fingerprint. `nym-blind verify-topology` runs the same tool. |
 | `blind_relay` | Network daemon | Standard CLI for a strictly blind, RAM-only rendezvous & splicing relay on the live Nym mixnet. `nym-blind relay` and `nym-blind blind-relay` run the same node. |
-| `nym-blind listen` | Server endpoint | Registers `k = 3` blinded HRW intro slots and handles incoming `BlindStream`s (`echo`, `recv-file`, `stdio`). |
+| `nym-blind listen` | Server endpoint | Registers `k = 3` blinded HRW intro slots and handles incoming `BlindStream`s (`echo`, `recv-file`, `stdio`). Pass `--topology` or `--unsigned-topology`. |
 | `nym-blind dial` | Client endpoint | Dials a target `PeerId` over disjoint `Tx ∩ Rx = ∅` relays (supports `--message`, `--file`, `stdin`, `--enable-wake`). |
 | `nym-blind expose` | Hidden TCP service | Exposes any local `127.0.0.1:<port>` TCP app anonymously over a multiplexed `BlindStream` (like Tor Onion Services). |
 | `nym-blind forward` | Local TCP client proxy | Binds a local TCP port, dials a remote `PeerId` once (with auto-reconnect), and multiplexes all local TCP connections. |
@@ -227,6 +228,47 @@ merge_topology --in op1.signed.json --in op2.signed.json --in op3.signed.json [-
 
 ---
 
+### 4.2c Unsigned topology JSON & dual-epoch grace
+
+`--unsigned-topology` loads an epoch snapshot without M-of-N signatures. Signed `--topology` remains the production trust path. Pass exactly one of `--topology` or `--unsigned-topology` on `listen`, `dial`, `expose`, `forward`, and `relay`.
+
+Unsigned JSON:
+
+```json
+{
+  "epoch_id": 1,
+  "epoch_seed": "1111111111111111111111111111111111111111111111111111111111111111",
+  "relays": [
+    { "relay_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "address": "<nym-address>" }
+  ],
+  "pow_bucket_secs": 60,
+  "initial_time_secs": 0,
+  "default_pow_bits": 8
+}
+```
+
+`pow_bucket_secs`, `initial_time_secs`, and `default_pow_bits` are optional and default to `60`, `0`, and `8`. Unknown fields are rejected, so a `SignedTopologyManifest` cannot be loaded as unsigned JSON. Relays still check that their live Nym address matches the listed entry when the relay id is present.
+
+```bash
+nym-blind listen --unsigned-topology unsigned_topology.json --mode echo
+nym-blind dial --unsigned-topology unsigned_topology.json --peer <64-HEX-PEER-ID> --message "hello"
+blind_relay --unsigned-topology unsigned_topology.json
+```
+
+During an epoch cutover, keep the previous epoch accepted as a grace topology:
+
+| Flag | Meaning |
+|---|---|
+| `--grace-topology <PATH>` | Signed manifest for the previous epoch. |
+| `--grace-unsigned-topology <PATH>` | Unsigned JSON for the previous epoch. Conflicts with `--grace-topology`. |
+| `--grace-until <UNIX_SECS>` | Unix timestamp after which the grace epoch is ignored. Omit for no expiry. |
+
+The grace `epoch_id` must differ from the primary epoch. Listen opens intro and wake slots on both epochs. Dial tries the primary epoch first and falls back to the grace topology on `PeerOffline` or timeout. Relays can also take `--grace-epoch-id` and `--grace-epoch-seed` when no grace topology file is supplied.
+
+Unsigned files are not authenticated. Anyone who can replace the file can change the relay set.
+
+---
+
 ### 4.3 `blind_relay` — Run a RAM-Only Blind Relay Node
 
 ```bash
@@ -238,8 +280,14 @@ nym-blind [--nym-mode <MODE>] blind-relay [OPTIONS]
 
 | Option | Default | Description |
 |---|---|---|
-| `--from-config <PATH>` | None | Load `mode`, `topology`, `gateway`, and the other relay settings from a JSON file. Explicit CLI flags override the file. |
-| `--topology <PATH>` | None | Verify a signed `SignedTopologyManifest` JSON and synchronize `epoch_id`, `epoch_seed`, `pow_bucket_secs`, and `pow_base_bits` automatically (also validates the relay's connected Nym address if listed). |
+| `--from-config <PATH>` | None | Load `mode`, `topology`, `unsigned_topology`, grace settings, `gateway`, and the other relay settings from a JSON file. Explicit CLI flags override the file. |
+| `--topology <PATH>` | None | Verify a signed `SignedTopologyManifest` JSON and synchronize `epoch_id`, `epoch_seed`, `pow_bucket_secs`, and `pow_base_bits` automatically (also validates the relay's connected Nym address if listed). Conflicts with `--unsigned-topology`. |
+| `--unsigned-topology <PATH>` | None | Load an unsigned epoch JSON snapshot and synchronize the same epoch parameters without verifying M-of-N signatures. Still checks this relay's live Nym address against the file. |
+| `--grace-topology <PATH>` | None | Signed topology whose epoch is accepted as the grace epoch during cutover. |
+| `--grace-unsigned-topology <PATH>` | None | Unsigned topology whose epoch is accepted as the grace epoch. Conflicts with `--grace-topology`. |
+| `--grace-epoch-id <U64>` | From grace topology | Grace epoch identifier accepted alongside the primary epoch. |
+| `--grace-epoch-seed <64-HEX>` | From grace topology | 64-char hex seed for the grace epoch. |
+| `--grace-until <UNIX_SECS>` | None | Unix timestamp after which the grace epoch is rejected. |
 | `--trust-authority <64-HEX>` | Manifest self-quorum | Pinned trusted authority pubkey when `--topology` is used (repeatable). |
 | `--min-threshold <USIZE>` | `manifest.threshold_m` | Minimum required quorum when `--trust-authority` is set. |
 | `--relay-id <64-HEX>` | Random / stored | Explicit 32-byte hex `RelayId` (refuses to overwrite an existing persistent `blind_relay_id` unless `--force-relay-id` is set). |
@@ -303,11 +351,16 @@ Prints `NymMode`, `Identity`, `RelayId`, `Address`, `Epoch`, `EpochSeed`, a read
 
 ```bash
 nym-blind [--nym-mode <MODE>] listen --topology <MANIFEST.json> [OPTIONS]
+nym-blind [--nym-mode <MODE>] listen --unsigned-topology <UNSIGNED.json> [OPTIONS]
 ```
 
 | Option | Default | Description |
 |---|---|---|
-| `--topology <PATH>` | *Required* | Path to M-of-N signed `SignedTopologyManifest` JSON. |
+| `--topology <PATH>` | *Required unless `--unsigned-topology`* | Path to M-of-N signed `SignedTopologyManifest` JSON. Conflicts with `--unsigned-topology`. |
+| `--unsigned-topology <PATH>` | *Required unless `--topology`* | Path to unsigned epoch topology JSON (`epoch_id`, `epoch_seed`, `relays`). Does not verify M-of-N signatures. |
+| `--grace-topology <PATH>` | None | Signed topology accepted as the grace epoch during cutover. |
+| `--grace-unsigned-topology <PATH>` | None | Unsigned topology accepted as the grace epoch. Conflicts with `--grace-topology`. |
+| `--grace-until <UNIX_SECS>` | None | Unix timestamp after which the grace topology is ignored. |
 | `--key <PATH>` | Ephemeral RAM key | Path to listener's JSON keyfile (use a saved keyfile so dialers know your stable `PeerId`). |
 | `--trust-authority <64-HEX>` | Manifest self-quorum | Pinned trusted authority public key (repeatable; enables strict root-of-trust verification). |
 | `--min-threshold <USIZE>` | `manifest.threshold_m` | Minimum valid signatures required from `--trust-authority`. |
@@ -327,12 +380,17 @@ nym-blind [--nym-mode <MODE>] listen --topology <MANIFEST.json> [OPTIONS]
 
 ```bash
 nym-blind [--nym-mode <MODE>] dial --topology <MANIFEST.json> --peer <64-HEX-PEER-ID> [OPTIONS]
+nym-blind [--nym-mode <MODE>] dial --unsigned-topology <UNSIGNED.json> --peer <64-HEX-PEER-ID> [OPTIONS]
 ```
 
 | Option | Default | Description |
 |---|---|---|
 | `--peer <64-HEX>` | *Required* | Target listener's 64-character hex Ed25519 `PeerId`. |
-| `--topology <PATH>` | *Required* | Path to M-of-N signed `SignedTopologyManifest` JSON. |
+| `--topology <PATH>` | *Required unless `--unsigned-topology`* | Path to M-of-N signed `SignedTopologyManifest` JSON. Conflicts with `--unsigned-topology`. |
+| `--unsigned-topology <PATH>` | *Required unless `--topology`* | Path to unsigned epoch topology JSON. Does not verify M-of-N signatures. |
+| `--grace-topology <PATH>` | None | Signed topology accepted as the grace epoch during cutover. |
+| `--grace-unsigned-topology <PATH>` | None | Unsigned topology accepted as the grace epoch. Conflicts with `--grace-topology`. |
+| `--grace-until <UNIX_SECS>` | None | Unix timestamp after which the grace topology is ignored. |
 | `--key <PATH>` | Ephemeral RAM key | Path to dialer's JSON keyfile (authenticated to the listener via `Noise_IK`). |
 | `--trust-authority <64-HEX>` | Manifest self-quorum | Pinned trusted authority public key (repeatable). |
 | `--min-threshold <USIZE>` | `manifest.threshold_m` | Minimum valid signatures required from `--trust-authority`. |
@@ -357,12 +415,17 @@ Accepts incoming mutually anonymous `BlindStream` sessions, runs the server side
 
 ```bash
 nym-blind [--nym-mode <MODE>] expose --target <HOST:PORT> --topology <MANIFEST.json> [OPTIONS]
+nym-blind [--nym-mode <MODE>] expose --target <HOST:PORT> --unsigned-topology <UNSIGNED.json> [OPTIONS]
 ```
 
 | Option | Default | Description |
 |---|---|---|
 | `--target <HOST:PORT>` | *Required* | Local TCP service address to expose (e.g. `127.0.0.1:22` or `127.0.0.1:8080`). |
-| `--topology <PATH>` | *Required* | Path to M-of-N signed `SignedTopologyManifest` JSON. |
+| `--topology <PATH>` | *Required unless `--unsigned-topology`* | Path to M-of-N signed `SignedTopologyManifest` JSON. Conflicts with `--unsigned-topology`. |
+| `--unsigned-topology <PATH>` | *Required unless `--topology`* | Path to unsigned epoch topology JSON. Does not verify M-of-N signatures. |
+| `--grace-topology <PATH>` | None | Signed topology accepted as the grace epoch during cutover. |
+| `--grace-unsigned-topology <PATH>` | None | Unsigned topology accepted as the grace epoch. Conflicts with `--grace-topology`. |
+| `--grace-until <UNIX_SECS>` | None | Unix timestamp after which the grace topology is ignored. |
 | `--key <PATH>` | Ephemeral RAM key | Path to service's JSON keyfile (strongly recommended so clients have a stable `PeerId`). |
 | `--trust-authority <64-HEX>` | Manifest self-quorum | Pinned trusted authority public key (repeatable). |
 | `--min-threshold <USIZE>` | `manifest.threshold_m` | Minimum valid signatures required from `--trust-authority`. |
@@ -383,13 +446,18 @@ Dials the remote service's `PeerId` **once** over live Nym, binds a local TCP po
 
 ```bash
 nym-blind [--nym-mode <MODE>] forward --peer <64-HEX-PEER-ID> --bind <IP:PORT> --topology <MANIFEST.json> [OPTIONS]
+nym-blind [--nym-mode <MODE>] forward --peer <64-HEX-PEER-ID> --bind <IP:PORT> --unsigned-topology <UNSIGNED.json> [OPTIONS]
 ```
 
 | Option | Default | Description |
 |---|---|---|
 | `--peer <64-HEX>` | *Required* | Remote exposed service's 64-character hex `PeerId`. |
 | `--bind <IP:PORT>` | *Required* | Local TCP listen socket to bind (e.g. `127.0.0.1:9090` or `127.0.0.1:2222`). |
-| `--topology <PATH>` | *Required* | Path to M-of-N signed `SignedTopologyManifest` JSON. |
+| `--topology <PATH>` | *Required unless `--unsigned-topology`* | Path to M-of-N signed `SignedTopologyManifest` JSON. Conflicts with `--unsigned-topology`. |
+| `--unsigned-topology <PATH>` | *Required unless `--topology`* | Path to unsigned epoch topology JSON. Does not verify M-of-N signatures. |
+| `--grace-topology <PATH>` | None | Signed topology accepted as the grace epoch during cutover. |
+| `--grace-unsigned-topology <PATH>` | None | Unsigned topology accepted as the grace epoch. Conflicts with `--grace-topology`. |
+| `--grace-until <UNIX_SECS>` | None | Unix timestamp after which the grace topology is ignored. |
 | `--key <PATH>` | Ephemeral RAM key | Path to client's JSON keyfile. |
 | `--trust-authority <64-HEX>` | Manifest self-quorum | Pinned trusted authority public key (repeatable). |
 | `--min-threshold <USIZE>` | `manifest.threshold_m` | Minimum valid signatures required from `--trust-authority`. |
@@ -703,5 +771,9 @@ RELAY_COUNT=4 ./scripts/run_bench_ab.sh
   The listener is either not running yet or using a different `live_topology.json` (`epoch_id` / `epoch_seed` mismatch). Pass `--enable-wake` on `dial` or `forward` if you want the client to deposit `WakeCapsule`s and wait automatically for the listener to boot.
 - **`topology manifest error` on startup:**
   Ensure `--trust-authority` lists the exact 64-hex `peer_id`s of your directory authorities and that `signatures.len() >= min_threshold`.
+- **`pass --topology <SIGNED.json> or --unsigned-topology <FILE>`:**
+  Client commands need exactly one primary topology. Do not pass both flags. A signed manifest is rejected by `--unsigned-topology` because unknown fields such as `signatures` are not allowed.
+- **Grace epoch rejected:**
+  The grace `epoch_id` must differ from the primary epoch. After `--grace-until`, the previous epoch is ignored.
 - **Inspecting live ARQ / Hop-Scotch / Nym logs without leaking secrets:**
   Pass `-v` (or `RUST_LOG=transport=debug,relay=info`) — secret seeds and client Nym addresses are redacted by type-level blindness and custom `Debug` implementations.
