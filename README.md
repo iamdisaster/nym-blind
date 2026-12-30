@@ -1,8 +1,6 @@
 # nym-blind-transport
 
-Anonymous P2P streams and TCP tunnels over the Nym mixnet. Connect by PeerId and a relay topology.
-
-`nym-blind-transport` is a peer-to-peer overlay on the live Nym mixnet. Two parties connect by Ed25519 `PeerId` and a topology of blind relays. The production trust path is an M-of-N signed manifest. An explicit unsigned JSON snapshot can load the same epoch parameters without directory signatures. Neither side publishes its own Nym address, and neither side needs the other side's IP address.
+Anonymous peer-to-peer streams and TCP tunnels over the live Nym mixnet. Two parties connect by Ed25519 `PeerId` and a shared relay topology. Neither side publishes its own Nym address, and neither side needs the other side's IP address.
 
 The public library is `nym-blind-sdk`. The command-line tools are `nym-blind`, `blind_relay`, `keygen`, `sign_topology`, `merge_topology`, and `verify_topology`.
 
@@ -12,21 +10,22 @@ The public library is `nym-blind-sdk`. The command-line tools are `nym-blind`, `
 Peer A  →  Nym mixnet  →  blind relay  →  Nym mixnet / SURB  →  Peer B
 ```
 
-Peers learn relay addresses from an epoch topology. The production path is an off-chain M-of-N signed manifest loaded with `--topology`. An unsigned snapshot loaded with `--unsigned-topology` carries the same `epoch_id`, `epoch_seed`, and relay list, but it is not authenticated by directory signatures. A usable topology lists at least 4 relays. Both peers must load the same topology. During an epoch cutover, clients and relays can also accept a previous grace topology until `--grace-until`.
+Peers learn relay addresses from an epoch topology. Both peers must load the same topology. A usable topology lists at least 4 relays.
 
-Each peer is identified by a 64-hex `PeerId`. Discovery uses epoch-blinded peer ids and local HRW rendezvous on the relays. There is no directory server and no DHT.
+There are two ways to load that topology:
 
-Blind relays keep channel state in RAM. They forward fixed-size 1544-byte cells and reply with single-use SURBs. Honest relay code sees a rendezvous token and ciphertext. Session traffic is authenticated and encrypted end to end with `Noise_IK`.
+- **Signed manifest** (`--topology`): M-of-N directory signatures. This is the production trust path.
+- **Unsigned snapshot** (`--unsigned-topology`): the same `epoch_id`, `epoch_seed`, and relay list, without signatures. `nym-blind discover-topology` can build this snapshot from Nyx and from `nym-blind:` lines published by Nym nodes.
 
-## What you can do with it
+## What you can do
 
 - `nym-blind listen` and `nym-blind dial` move messages, files, or stdio between two `PeerId`s.
-- `nym-blind expose` publishes a local TCP service, such as SSH, HTTP, git, or a database, behind a `PeerId`.
-- `nym-blind forward` binds a local TCP port and carries those connections to that remote `PeerId`.
-- `nym-blind-sdk` embeds the same transport in another program: a messenger, a custom RPC service, or a relay.
-- `blind_relay` runs one RAM-only forwarding node. Relays are started separately from clients.
+- `nym-blind expose` publishes a local TCP service behind a `PeerId`.
+- `nym-blind forward` binds a local TCP port and carries those connections to a remote `PeerId`.
+- `nym-blind-sdk` embeds the same transport in another program.
+- `blind_relay` runs one RAM-only forwarding node.
 
-`nym-default` is the mode for real use. `nym-development` is for a local multi-process test on one machine. Modes: [`nym-development_vs_nym_default.md`](nym-development_vs_nym_default.md)
+`nym-default` is the mode for real use. `nym-development` is for a local multi-process test on one machine.
 
 ## Requirements
 
@@ -66,7 +65,7 @@ mkdir -p keys
 ./target/release/keygen --label john  --out keys/john.key.json
 ```
 
-Start four relays. On one computer, `nym-development` on the relays avoids saturating the local uplink. Clients stay on `nym-default`. 
+Start four relays. On one computer, put the relays on `nym-development` so they do not saturate the local uplink. Keep the clients on `nym-default`.
 
 ```bash
 EPOCH_SEED="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
@@ -77,7 +76,7 @@ EPOCH_SEED="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
 ./target/release/blind_relay --nym-mode nym-development --epoch-id 1 --epoch-seed "$EPOCH_SEED" > relay4.log 2>&1 &
 ```
 
-Wait until each log contains a line that is exactly `READY`, then sign the topology from those relay lines:
+Wait until each log contains a line that is exactly `READY`, then sign the topology:
 
 ```bash
 ./target/release/sign_topology \
@@ -125,17 +124,17 @@ ANNA_PEER="$(./target/release/nym-blind pubkey --key keys/anna.key.json)"
   --verify-echo
 ```
 
-Stop the relays with:
+Stop the relays with `pkill -x blind_relay`. The default relay identity is ephemeral, so a restart needs a newly signed topology.
+
+## Discover an unsigned topology
+
+A relay prints an `Announce` line after `READY`. Paste that line into the Nym node's `description.toml` `details`. After enough bonded, active, high-score nodes publish unique announcements, build the snapshot:
 
 ```bash
-pkill -x blind_relay
+./target/release/nym-blind discover-topology --out unsigned_topology.json
 ```
 
-The default relay identity is ephemeral. After the relays restart, sign a new topology from the new relay logs and use that new file.
-
-## Unsigned topology
-
-`--unsigned-topology` loads a JSON snapshot with `epoch_id`, `epoch_seed`, and `relays`. Optional PoW fields default to `pow_bucket_secs = 60`, `initial_time_secs = 0`, and `default_pow_bits = 8`. Unknown fields are rejected, so a signed manifest cannot be loaded on this path. Pass exactly one of `--topology` or `--unsigned-topology`.
+Then load it:
 
 ```bash
 ./target/release/nym-blind listen \
@@ -144,28 +143,24 @@ The default relay identity is ephemeral. After the relays restart, sign a new to
   --mode echo
 ```
 
-Unsigned loading does not verify M-of-N signatures. Anyone who can replace the file can change the relay set. Keep signed manifests as the production trust path.
-
-During a cutover, add `--grace-topology` or `--grace-unsigned-topology`, plus `--grace-until <UNIX_SECS>` if the previous epoch should expire. The grace `epoch_id` must differ from the primary epoch.
+Unsigned loading skips M-of-N signatures. Anyone who can replace the file can change the relay set.
 
 ## Limits
 
-The mixnet hides the client IP from the other peer and from the relays. The Nym entry gateway still sees the client IP. A reused `PeerId` remains an identifier. Pin the topology authorities before trusting a manifest. An empty authority list accepts the authority set written inside the manifest itself. An unsigned topology file is not authenticated.
+The mixnet hides the client IP from the other peer and from the relays. The Nym entry gateway still sees the client IP. A reused `PeerId` remains an identifier. Pin topology authorities before trusting a signed manifest. An unsigned file is not authenticated.
 
 This overlay carries a live session. A wake capsule can wait for a peer that comes back shortly. It does not store application messages for later delivery. Mixnet delay is measured in seconds.
 
 ## Documentation
 
-- Overview: [`nym-blind.md`](nym-blind.md)
-- CLI and operator recipes: [`crates/nym-blind-cli/cli.md`](crates/nym-blind-cli/cli.md)
-- Relay operation: [`crates/relay/relay.md`](crates/relay/relay.md)
-- SDK embedding: [`crates/nym-blind-sdk/sdk.md`](crates/nym-blind-sdk/sdk.md)
+| File | Read it for |
+|---|---|
+| [`nym-blind.md`](nym-blind.md) | How a session, topology, and discovery fit together |
+| [`crates/nym-blind-cli/cli.md`](crates/nym-blind-cli/cli.md) | CLI commands and operator recipes |
+| [`crates/relay/relay.md`](crates/relay/relay.md) | Running a blind relay |
+| [`crates/nym-blind-sdk/sdk.md`](crates/nym-blind-sdk/sdk.md) | Embedding the transport in Rust |
+| [`nym-development_vs_nym_default.md`](nym-development_vs_nym_default.md) | Mixnet mode differences |
 
 ## License
 
-Licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+Licensed under either of Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT ([LICENSE-MIT](LICENSE-MIT)), at your option.
