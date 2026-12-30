@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-crypto",
+    "crates/wire",
+    "crates/mixnet-adapter",
+    "crates/relay",
+    "crates/transport",
+    "crates/nym-blind-sdk",
+    "crates/nym-blind-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.81"
+
+[workspace.dependencies]
+# Internal crates (Phases 1-5 + public SDK facade)
+core-crypto = { path = "crates/core-crypto" }
+wire = { path = "crates/wire" }
+mixnet-adapter = { path = "crates/mixnet-adapter" }
+relay = { path = "crates/relay" }
+transport = { path = "crates/transport" }
+nym-blind-sdk = { path = "crates/nym-blind-sdk" }
+
+# Async & networking
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+bytes = "1"
+nym-sdk = { version = "4.0.0", default-features = false, features = ["tls-ring"] }
+
+# Cryptography
+blake3 = "1.8"
+chacha20poly1305 = "0.10"
+curve25519-dalek = { version = "4.1", features = ["zeroize", "digest"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core", "hazmat", "zeroize"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+sha2 = "0.10"
+snow = "0.9"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+rand = "0.8"
+
+# Serialization & encoding
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1.0"
+postcard = { version = "1.1", features = ["use-std"] }
+hex = "0.4"
+
+# CLI, errors & logging
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Testing
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"

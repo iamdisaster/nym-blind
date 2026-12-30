@@ -1,0 +1,32 @@
+[package]
+name = "nym-blind-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ergonomic Rust SDK for mutually anonymous P2P streams, datagrams, and multiplexed tunnels over the live Nym mixnet"
+readme = "sdk.md"
+
+[dependencies]
+bytes.workspace = true
+core-crypto.workspace = true
+hex.workspace = true
+mixnet-adapter.workspace = true
+rand.workspace = true
+relay.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+transport.workspace = true
+wire.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+sha2.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

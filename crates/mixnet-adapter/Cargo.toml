@@ -1,0 +1,26 @@
+[package]
+name = "mixnet-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+core-crypto.workspace = true
+hex.workspace = true
+nym-client-core = { version = "4.0.0", default-features = false }
+nym-client-core-gateways-storage = "4.0.0"
+nym-crypto = "4.0.0"
+nym-gateway-requests = "4.0.0"
+nym-sdk.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time = "0.3"
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

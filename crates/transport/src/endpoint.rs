@@ -1,0 +1,2063 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use core_crypto::{
+    derive_pow_challenge, solve_pow, BlindedKeypair, BlindedPeerId, IdentityKeypair,
+    NoiseHandshake, PeerId, RelayId, RendezvousToken,
+};
+use mixnet_adapter::{GatewayPool, MixnetAddress, MixnetBackend};
+use rand::rngs::OsRng;
+use rand::seq::SliceRandom;
+use rand::RngCore;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::{debug, trace, warn};
+use wire::{
+    close_channel_commit, deposit_wake_pow_binding, open_channel_pow_binding,
+    open_intro_pow_binding, open_intro_signing_bytes, poll_wake_signing_bytes, ControlFrame,
+    FixedFrameType, FixedWireFrame, IntroDescriptor, RelayMessage, RelayPathSpec,
+    RelayRejectReason, TrafficProfile, WakeCapsule, WIRE_PROTOCOL_VERSION,
+};
+
+use crate::config::TransportConfig;
+use crate::error::TransportError;
+use crate::session::{
+    spawn_session, BlindStream, OpenedRxPath, PathOpenRequest, PathOpenResult, PathOpenerFn,
+    RemoteTxPath, SessionInbound, SessionSpawnParams, TokenCleanupFn,
+};
+use crate::topology::{EpochTopology, RelayDescriptor};
+
+const SESSION_HANDSHAKE_PROLOGUE: &[u8] = b"nym-blind-transport/v1/session-ik";
+const WAKE_REVERSE_HANDSHAKE_PROLOGUE: &[u8] = b"nym-blind-transport/v1/wake-reverse-ik";
+const SESSION_INBOUND_CHANNEL_CAP: usize = 512;
+
+struct PendingDialHandshake {
+    m2_tx: Option<oneshot::Sender<FixedWireFrame>>,
+}
+
+struct DemuxTables {
+    /// Active sessions indexed by each of their opened Rx `RendezvousToken`s.
+    sessions_by_token: HashMap<RendezvousToken, mpsc::Sender<SessionInbound>>,
+    /// Pending `OpenChannelAck` waiters indexed by `RendezvousToken`.
+    open_channel_waiters: HashMap<RendezvousToken, oneshot::Sender<OpenChannelAckInfo>>,
+    /// Pending `OpenIntroAck` waiters indexed by `BlindedPeerId`.
+    open_intro_waiters: HashMap<BlindedPeerId, Vec<oneshot::Sender<OpenIntroAckInfo>>>,
+    /// Pending `DeliverIntroAck` waiters indexed by `BlindedPeerId`.
+    deliver_intro_waiters: HashMap<BlindedPeerId, Vec<oneshot::Sender<DeliverIntroAckInfo>>>,
+    /// Pending `DepositWakeAck` waiters indexed by `capsule_id`.
+    deposit_wake_waiters: HashMap<[u8; 16], Vec<oneshot::Sender<DepositWakeAckInfo>>>,
+    /// Pending `PollWakeResponse` waiters indexed by `BlindedPeerId`.
+    poll_wake_waiters: HashMap<BlindedPeerId, Vec<oneshot::Sender<Vec<WakeCapsule>>>>,
+    /// Pending dial / reverse-wake handshake frames arriving on newly opened Rx tokens.
+    pending_dials: HashMap<RendezvousToken, Arc<Mutex<PendingDialHandshake>>>,
+    /// Active listener intro receiver (receives incoming `DeliverIntro` frames).
+    intro_inbound_tx: Option<mpsc::Sender<(BlindedPeerId, u64, FixedWireFrame)>>,
+    /// Cached adaptive PoW difficulty observed per relay.
+    relay_difficulty_hints: HashMap<RelayId, u8>,
+}
+
+impl DemuxTables {
+    fn new() -> Self {
+        Self {
+            sessions_by_token: HashMap::new(),
+            open_channel_waiters: HashMap::new(),
+            open_intro_waiters: HashMap::new(),
+            deliver_intro_waiters: HashMap::new(),
+            deposit_wake_waiters: HashMap::new(),
+            poll_wake_waiters: HashMap::new(),
+            pending_dials: HashMap::new(),
+            intro_inbound_tx: None,
+            relay_difficulty_hints: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OpenChannelAckInfo {
+    accepted: bool,
+    current_difficulty_bits: u8,
+    reject_reason: Option<RelayRejectReason>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenIntroAckInfo {
+    accepted: bool,
+    current_difficulty_bits: u8,
+    reject_reason: Option<RelayRejectReason>,
+}
+
+#[derive(Debug, Clone)]
+struct DeliverIntroAckInfo {
+    delivered: bool,
+    reject_reason: Option<RelayRejectReason>,
+}
+
+#[derive(Debug, Clone)]
+struct DepositWakeAckInfo {
+    accepted: bool,
+    current_difficulty_bits: u8,
+    reject_reason: Option<RelayRejectReason>,
+}
+
+struct EndpointCore {
+    identity: IdentityKeypair,
+    topology: EpochTopology,
+    config: TransportConfig,
+    gateway_pool: Arc<GatewayPool>,
+    demux: Mutex<DemuxTables>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl EndpointCore {
+    fn current_logical_secs(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_else(|_| self.topology.initial_time_secs())
+    }
+
+    fn current_time_bucket(&self) -> u64 {
+        let bucket_secs = self.topology.pow_bucket_secs().max(1);
+        self.current_logical_secs() / bucket_secs
+    }
+
+    fn pow_bits_for(&self, relay_id: &RelayId) -> u8 {
+        self.demux
+            .lock()
+            .ok()
+            .and_then(|d| d.relay_difficulty_hints.get(relay_id).copied())
+            .unwrap_or_else(|| self.topology.default_pow_bits())
+    }
+
+    fn update_pow_hint(&self, relay_id: RelayId, bits: u8) {
+        if let Ok(mut d) = self.demux.lock() {
+            d.relay_difficulty_hints.insert(relay_id, bits);
+        }
+    }
+
+    /// Open a blind `(RendezvousToken -> SURB queue)` receive channel on `relay`,
+    /// automatically adapting to PoW difficulty escalation and retrying on packet loss
+    /// (rotating gateway pool slots across retries).
+    async fn open_blind_rx_channel_with_limit(
+        self: &Arc<Self>,
+        relay: &RelayDescriptor,
+        path_id: u16,
+        generation: u32,
+        gateway_idx: usize,
+        initial_surbs: u16,
+        max_attempts: usize,
+    ) -> Result<OpenedRxPath, TransportError> {
+        let mut difficulty = self.pow_bits_for(&relay.relay_id);
+        let mut last_err = TransportError::Timeout("OpenChannel");
+        let pool_size = self.gateway_pool.pool_size().await.max(1);
+        // Relay slots accept up to 256 SURBs. Cap the OpenChannel stock at 128 so a
+        // 64-credit path plus its ACK SURB fits, while one control message stays bounded.
+        let total_surbs = initial_surbs.saturating_add(1).min(128);
+
+        // Keep all previous attempts' tokens registered in `open_channel_waiters` across
+        // retries so a delayed `OpenChannelAck` (> `control_retry_interval * 2` under heavy
+        // `nym-default` Poisson cover traffic) immediately succeeds instead of being dropped!
+        let (multi_tx, mut multi_rx) =
+            mpsc::unbounded_channel::<(RendezvousToken, [u8; 32], usize, OpenChannelAckInfo)>();
+        let mut pending_tokens: Vec<(RendezvousToken, [u8; 32], usize)> = Vec::new();
+
+        for attempt in 0..max_attempts.max(1) {
+            let attempt_gw = (gateway_idx + attempt) % pool_size;
+            let token = RendezvousToken::random(&mut OsRng);
+            let mut close_secret = [0u8; 32];
+            OsRng.fill_bytes(&mut close_secret);
+            let close_commit = close_channel_commit(&close_secret);
+
+            let bucket = self.current_time_bucket();
+            let challenge =
+                derive_pow_challenge(&relay.relay_id, &self.topology.epoch_seed(), bucket);
+            let binding =
+                open_channel_pow_binding(&token, &close_commit, self.config.channel_ttl_secs);
+            let pow = solve_pow(
+                &challenge,
+                &binding,
+                difficulty,
+                self.config.max_pow_iterations,
+            )?;
+
+            let (ack_tx, ack_rx) = oneshot::channel::<OpenChannelAckInfo>();
+            {
+                let mut d = self
+                    .demux
+                    .lock()
+                    .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
+                d.open_channel_waiters.insert(token, ack_tx);
+            }
+            pending_tokens.push((token, close_secret, attempt_gw));
+
+            let fwd_tx = multi_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(info) = ack_rx.await {
+                    let _ = fwd_tx.send((token, close_secret, attempt_gw, info));
+                }
+            });
+
+            let msg = RelayMessage::OpenChannel {
+                token,
+                close_commit,
+                ttl_secs: self.config.channel_ttl_secs,
+                pow,
+            };
+            let encoded = msg.encode()?;
+            let send_res = self
+                .gateway_pool
+                .send_anonymous_via(attempt_gw, &relay.address, encoded, total_surbs)
+                .await;
+
+            if let Err(err) = send_res {
+                if let Ok(mut d) = self.demux.lock() {
+                    d.open_channel_waiters.remove(&token);
+                }
+                pending_tokens.retain(|(t, _, _)| *t != token);
+                if matches!(
+                    err,
+                    mixnet_adapter::MixnetError::UnknownEndpoint(_)
+                        | mixnet_adapter::MixnetError::EndpointDisconnected
+                ) {
+                    if let Ok(mut d) = self.demux.lock() {
+                        for (t, _, _) in &pending_tokens {
+                            d.open_channel_waiters.remove(t);
+                        }
+                    }
+                    return Err(TransportError::Mixnet(err));
+                }
+                last_err = TransportError::Mixnet(err);
+                tokio::time::sleep(self.config.control_retry_interval).await;
+                continue;
+            }
+
+            match tokio::time::timeout(self.config.control_retry_interval * 2, multi_rx.recv())
+                .await
+            {
+                Ok(Some((ack_token, ack_secret, ack_gw, info))) => {
+                    pending_tokens.retain(|(t, _, _)| *t != ack_token);
+                    self.update_pow_hint(relay.relay_id, info.current_difficulty_bits);
+                    if info.accepted {
+                        // Deregister any other in-flight retry tokens for this slot.
+                        if let Ok(mut d) = self.demux.lock() {
+                            for (t, _, _) in &pending_tokens {
+                                d.open_channel_waiters.remove(t);
+                            }
+                        }
+                        return Ok(OpenedRxPath {
+                            spec: RelayPathSpec {
+                                path_id,
+                                relay_id: relay.relay_id,
+                                token: ack_token,
+                                initial_surb_credit: total_surbs.saturating_sub(1),
+                                generation,
+                            },
+                            relay_addr: relay.address.clone(),
+                            close_secret: ack_secret,
+                            gateway_idx: ack_gw,
+                        });
+                    }
+                    if info.reject_reason == Some(RelayRejectReason::InsufficientPow) {
+                        difficulty = info.current_difficulty_bits.max(difficulty);
+                        last_err =
+                            TransportError::RelayRejected(RelayRejectReason::InsufficientPow);
+                        continue;
+                    }
+                    last_err = TransportError::RelayRejected(
+                        info.reject_reason
+                            .unwrap_or(RelayRejectReason::InvalidRequest),
+                    );
+                }
+                Ok(None) => return Err(TransportError::Closed),
+                Err(_) => {
+                    last_err = TransportError::Timeout("OpenChannelAck");
+                }
+            }
+        }
+
+        if let Ok(mut d) = self.demux.lock() {
+            for (t, _, _) in &pending_tokens {
+                d.open_channel_waiters.remove(t);
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Open `count` distinct blind receive channels excluding `excluded_relays`, pinning
+    /// each path onto a distinct gateway slot in `GatewayPool` and automatically falling
+    /// back to alternate disjoint relay candidates if any selected relay is slow or unreachable.
+    async fn open_disjoint_rx_paths(
+        self: &Arc<Self>,
+        count: usize,
+        excluded_relays: &HashSet<RelayId>,
+    ) -> Result<Vec<OpenedRxPath>, TransportError> {
+        let mut all_candidates: Vec<RelayDescriptor> = {
+            let mut rng = OsRng;
+            let primary = self
+                .topology
+                .select_disjoint_relays(count, excluded_relays, &mut rng)?;
+            let primary_ids: HashSet<RelayId> = primary.iter().map(|r| r.relay_id).collect();
+            let mut extras: Vec<RelayDescriptor> = self
+                .topology
+                .relays()
+                .iter()
+                .filter(|r| {
+                    !excluded_relays.contains(&r.relay_id) && !primary_ids.contains(&r.relay_id)
+                })
+                .cloned()
+                .collect();
+            extras.shuffle(&mut rng);
+            let mut out = primary;
+            out.extend(extras);
+            out
+        };
+
+        let pool_size = self.gateway_pool.pool_size().await.max(1);
+        let initial_surbs = self.config.initial_surbs_per_path;
+        let has_fallbacks = all_candidates.len() > count;
+        let primary_attempts = if has_fallbacks {
+            2
+        } else {
+            self.config.control_max_attempts
+        };
+
+        let primary_batch: Vec<RelayDescriptor> = all_candidates.drain(..count).collect();
+
+        // Open initial disjoint Rx paths concurrently so live Nym channel setup takes ~1 RTT.
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, relay) in primary_batch.into_iter().enumerate() {
+            let core = Arc::clone(self);
+            let path_id = (idx as u16) + 1;
+            let gw_idx = idx % pool_size;
+            join_set.spawn(async move {
+                let res = core
+                    .open_blind_rx_channel_with_limit(
+                        &relay,
+                        path_id,
+                        1,
+                        gw_idx,
+                        initial_surbs,
+                        primary_attempts,
+                    )
+                    .await;
+                (idx, res)
+            });
+        }
+
+        let mut opened_pairs: Vec<(usize, OpenedRxPath)> = Vec::new();
+        let mut failed_slots: Vec<usize> = Vec::new();
+        let mut first_err: Option<TransportError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, Ok(path))) => opened_pairs.push((idx, path)),
+                Ok((idx, Err(err))) => {
+                    failed_slots.push(idx);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(TransportError::Protocol("rx open task panicked"));
+                    }
+                }
+            }
+        }
+
+        // If any primary relay failed/timed out, transparently fall back to spare disjoint relays!
+        if !failed_slots.is_empty() && !all_candidates.is_empty() {
+            let mut spare_iter = all_candidates.into_iter();
+            let mut still_failed = false;
+            for slot_idx in failed_slots {
+                let path_id = (slot_idx as u16) + 1;
+                let gw_idx = slot_idx % pool_size;
+                let mut slot_opened = false;
+                for spare in spare_iter.by_ref() {
+                    match self
+                        .open_blind_rx_channel_with_limit(
+                            &spare,
+                            path_id,
+                            1,
+                            gw_idx,
+                            initial_surbs,
+                            2,
+                        )
+                        .await
+                    {
+                        Ok(path) => {
+                            opened_pairs.push((slot_idx, path));
+                            slot_opened = true;
+                            break;
+                        }
+                        Err(err) => {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+                if !slot_opened {
+                    still_failed = true;
+                    break;
+                }
+            }
+            if !still_failed {
+                first_err = None;
+            }
+        }
+
+        if let Some(err) = first_err {
+            let to_close: Vec<OpenedRxPath> = opened_pairs.into_iter().map(|(_, p)| p).collect();
+            self.close_rx_paths(&to_close).await;
+            return Err(err);
+        }
+
+        opened_pairs.sort_by_key(|(idx, _)| *idx);
+        Ok(opened_pairs.into_iter().map(|(_, p)| p).collect())
+    }
+
+    /// Register a blinded `OpenIntro` slot on a deterministic HRW rendezvous relay.
+    async fn open_intro_slot(
+        self: &Arc<Self>,
+        relay: &RelayDescriptor,
+        blinded_kp: &BlindedKeypair,
+        gateway_idx: usize,
+    ) -> Result<(), TransportError> {
+        let blinded_id = blinded_kp.blinded_peer_id();
+        let epoch_id = self.topology.epoch_id();
+        let mut difficulty = self.pow_bits_for(&relay.relay_id);
+        let mut last_err = TransportError::Timeout("OpenIntro");
+
+        for attempt in 0..self.config.control_max_attempts {
+            let ttl_secs = self
+                .config
+                .channel_ttl_secs
+                .saturating_sub(attempt as u32)
+                .max(30);
+            let bucket = self.current_time_bucket();
+            let challenge =
+                derive_pow_challenge(&relay.relay_id, &self.topology.epoch_seed(), bucket);
+            let binding = open_intro_pow_binding(&blinded_id, epoch_id, ttl_secs);
+            let pow = solve_pow(
+                &challenge,
+                &binding,
+                difficulty,
+                self.config.max_pow_iterations,
+            )?;
+
+            let sig_input = open_intro_signing_bytes(&blinded_id, epoch_id, ttl_secs);
+            let signature = blinded_kp.sign(&sig_input)?;
+
+            let (ack_tx, ack_rx) = oneshot::channel();
+            {
+                let mut d = self
+                    .demux
+                    .lock()
+                    .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
+                d.open_intro_waiters
+                    .entry(blinded_id)
+                    .or_default()
+                    .push(ack_tx);
+            }
+
+            let msg = RelayMessage::OpenIntro {
+                blinded_peer_id: blinded_id,
+                epoch_id,
+                ttl_secs,
+                pow,
+                signature,
+            };
+            let encoded = msg.encode()?;
+            let total_surbs = self.config.intro_surbs_per_node.saturating_add(1).min(64);
+            if let Err(err) = self
+                .gateway_pool
+                .send_anonymous_via(gateway_idx, &relay.address, encoded, total_surbs)
+                .await
+            {
+                last_err = TransportError::Mixnet(err);
+                tokio::time::sleep(self.config.control_retry_interval).await;
+                continue;
+            }
+
+            match tokio::time::timeout(self.config.control_retry_interval * 2, ack_rx).await {
+                Ok(Ok(info)) => {
+                    self.update_pow_hint(relay.relay_id, info.current_difficulty_bits);
+                    if info.accepted {
+                        return Ok(());
+                    }
+                    if info.reject_reason == Some(RelayRejectReason::InsufficientPow) {
+                        difficulty = info.current_difficulty_bits.max(difficulty);
+                        last_err =
+                            TransportError::RelayRejected(RelayRejectReason::InsufficientPow);
+                        continue;
+                    }
+                    last_err = TransportError::RelayRejected(
+                        info.reject_reason
+                            .unwrap_or(RelayRejectReason::InvalidRequest),
+                    );
+                }
+                Ok(Err(_)) => return Err(TransportError::Closed),
+                Err(_) => {
+                    last_err = TransportError::Timeout("OpenIntroAck");
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    /// Deposit an encrypted `WakeCapsule` onto a deterministic HRW rendezvous relay with adaptive PoW.
+    async fn deposit_wake_capsule_at(
+        self: &Arc<Self>,
+        relay: &RelayDescriptor,
+        capsule: &WakeCapsule,
+    ) -> Result<(), TransportError> {
+        let mut difficulty = self.pow_bits_for(&relay.relay_id);
+        let mut last_err = TransportError::Timeout("DepositWakeCapsule");
+        let binding = deposit_wake_pow_binding(capsule);
+
+        for attempt in 0..self.config.control_max_attempts {
+            // Adjust capsule TTL slightly on retry after timeout only if needed; note that
+            // WakeCapsule::seal_intro does NOT bind ttl_secs inside the Noise prologue,
+            // so PoW binding stays fresh on retry while preserving identical capsule_id!
+            let mut attempt_capsule = capsule.clone();
+            if attempt > 0 {
+                attempt_capsule.ttl_secs = attempt_capsule
+                    .ttl_secs
+                    .saturating_sub(attempt as u32)
+                    .max(10);
+            }
+            let attempt_binding = if attempt == 0 {
+                binding
+            } else {
+                deposit_wake_pow_binding(&attempt_capsule)
+            };
+
+            let bucket = self.current_time_bucket();
+            let challenge =
+                derive_pow_challenge(&relay.relay_id, &self.topology.epoch_seed(), bucket);
+            let pow = solve_pow(
+                &challenge,
+                &attempt_binding,
+                difficulty,
+                self.config.max_pow_iterations,
+            )?;
+
+            let (ack_tx, ack_rx) = oneshot::channel();
+            {
+                let mut d = self
+                    .demux
+                    .lock()
+                    .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
+                d.deposit_wake_waiters
+                    .entry(capsule.capsule_id)
+                    .or_default()
+                    .push(ack_tx);
+            }
+
+            let encoded = RelayMessage::DepositWakeCapsule {
+                capsule: attempt_capsule,
+                pow,
+            }
+            .encode()?;
+
+            if let Err(err) = self
+                .gateway_pool
+                .send_anonymous(&relay.address, encoded, 1)
+                .await
+            {
+                last_err = TransportError::Mixnet(err);
+                tokio::time::sleep(self.config.control_retry_interval).await;
+                continue;
+            }
+
+            match tokio::time::timeout(self.config.control_retry_interval * 2, ack_rx).await {
+                Ok(Ok(info)) => {
+                    self.update_pow_hint(relay.relay_id, info.current_difficulty_bits);
+                    if info.accepted {
+                        return Ok(());
+                    }
+                    if info.reject_reason == Some(RelayRejectReason::InsufficientPow) {
+                        difficulty = info.current_difficulty_bits.max(difficulty);
+                        last_err =
+                            TransportError::RelayRejected(RelayRejectReason::InsufficientPow);
+                        continue;
+                    }
+                    return Err(TransportError::RelayRejected(
+                        info.reject_reason
+                            .unwrap_or(RelayRejectReason::InvalidRequest),
+                    ));
+                }
+                Ok(Err(_)) => return Err(TransportError::Closed),
+                Err(_) => {
+                    last_err = TransportError::Timeout("DepositWakeAck");
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    /// Poll a single HRW rendezvous relay for queued `WakeCapsule`s using our `BlindedKeypair`.
+    async fn poll_wake_capsules_at(
+        self: &Arc<Self>,
+        relay: &RelayDescriptor,
+        blinded_kp: &BlindedKeypair,
+    ) -> Result<Vec<WakeCapsule>, TransportError> {
+        let blinded_target = blinded_kp.blinded_peer_id();
+        let epoch_id = self.topology.epoch_id();
+        let timestamp_secs = self.current_logical_secs();
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+
+        let sig_input = poll_wake_signing_bytes(&blinded_target, epoch_id, timestamp_secs, &nonce);
+        let signature = blinded_kp.sign(&sig_input)?;
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut d = self
+                .demux
+                .lock()
+                .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
+            d.poll_wake_waiters
+                .entry(blinded_target)
+                .or_default()
+                .push(resp_tx);
+        }
+
+        let encoded = RelayMessage::PollWakeCapsules {
+            blinded_target,
+            epoch_id,
+            timestamp_secs,
+            nonce,
+            signature,
+        }
+        .encode()?;
+
+        // Supply 6 reply SURBs (still fits inside a single outbound Nym RegularPacket while
+        // providing ~9.6 KiB of reply capacity so a multi-capsule `PollWakeResponse` batch of up
+        // to `MAX_WAKE_POLL_BATCH = 8` IntroDescriptor capsules never starves when `surbs_per_frame = 1`).
+        const POLL_WAKE_REPLY_SURBS: u16 = 6;
+        self.gateway_pool
+            .send_anonymous(&relay.address, encoded, POLL_WAKE_REPLY_SURBS)
+            .await?;
+
+        match tokio::time::timeout(self.config.control_retry_interval * 2, resp_rx).await {
+            Ok(Ok(capsules)) => Ok(capsules),
+            Ok(Err(_)) => Err(TransportError::Closed),
+            Err(_) => Err(TransportError::Timeout("PollWakeResponse")),
+        }
+    }
+
+    fn register_session_tokens(
+        self: &Arc<Self>,
+        rx_paths: &[OpenedRxPath],
+    ) -> (mpsc::Sender<SessionInbound>, mpsc::Receiver<SessionInbound>) {
+        let (tx, rx) = mpsc::channel(SESSION_INBOUND_CHANNEL_CAP);
+        if let Ok(mut d) = self.demux.lock() {
+            for p in rx_paths {
+                d.sessions_by_token.insert(p.spec.token, tx.clone());
+            }
+        }
+        (tx, rx)
+    }
+
+    fn make_token_cleanup_callback(self: &Arc<Self>) -> TokenCleanupFn {
+        let core = Arc::clone(self);
+        Arc::new(move |tokens: &[RendezvousToken]| {
+            if let Ok(mut d) = core.demux.lock() {
+                for tok in tokens {
+                    d.sessions_by_token.remove(tok);
+                }
+            }
+        })
+    }
+
+    /// Build a non-blocking `PathOpenerFn` for Make-Before-Break Hop-Scotch rotation and failover.
+    ///
+    /// Automatically iterates across shuffled disjoint candidate relays so dead relays are
+    /// skipped cleanly without stalling the active `SessionEngine`.
+    fn make_path_opener_callback(
+        self: &Arc<Self>,
+        session_tx: mpsc::Sender<SessionInbound>,
+    ) -> PathOpenerFn {
+        let core = Arc::clone(self);
+        Arc::new(move |req: PathOpenRequest| {
+            let core = Arc::clone(&core);
+            let session_tx = session_tx.clone();
+            tokio::spawn(async move {
+                let mut candidates: Vec<RelayDescriptor> = core
+                    .topology
+                    .relays()
+                    .iter()
+                    .filter(|r| !req.excluded_relays.contains(&r.relay_id))
+                    .cloned()
+                    .collect();
+                {
+                    let mut rng = OsRng;
+                    candidates.shuffle(&mut rng);
+                }
+
+                if candidates.is_empty() {
+                    let _ = session_tx
+                        .send(SessionInbound::PathOpened(Box::new(PathOpenResult {
+                            replacing_path_id: req.replacing_path_id,
+                            is_failover: req.is_failover,
+                            outcome: Err(TransportError::InsufficientDisjointRelays {
+                                needed: 1,
+                                available: 0,
+                            }),
+                        })))
+                        .await;
+                    return;
+                }
+
+                let mut last_err = TransportError::Timeout("HopScotch OpenChannel");
+                let per_candidate_attempts = if candidates.len() > 1 {
+                    2
+                } else {
+                    core.config.control_max_attempts
+                };
+                for candidate in candidates {
+                    match core
+                        .open_blind_rx_channel_with_limit(
+                            &candidate,
+                            req.new_path_id,
+                            req.generation,
+                            req.gateway_idx,
+                            core.config.initial_surbs_per_path,
+                            per_candidate_attempts,
+                        )
+                        .await
+                    {
+                        Ok(opened) => {
+                            // Register token into endpoint demux BEFORE notifying SessionEngine.
+                            if let Ok(mut d) = core.demux.lock() {
+                                d.sessions_by_token
+                                    .insert(opened.spec.token, session_tx.clone());
+                            }
+                            let _ = session_tx
+                                .send(SessionInbound::PathOpened(Box::new(PathOpenResult {
+                                    replacing_path_id: req.replacing_path_id,
+                                    is_failover: req.is_failover,
+                                    outcome: Ok(opened),
+                                })))
+                                .await;
+                            return;
+                        }
+                        Err(err) => {
+                            last_err = err;
+                        }
+                    }
+                }
+
+                let _ = session_tx
+                    .send(SessionInbound::PathOpened(Box::new(PathOpenResult {
+                        replacing_path_id: req.replacing_path_id,
+                        is_failover: req.is_failover,
+                        outcome: Err(last_err),
+                    })))
+                    .await;
+            });
+        })
+    }
+
+    fn resolve_remote_paths(
+        &self,
+        specs: &[RelayPathSpec],
+    ) -> Result<Vec<RemoteTxPath>, TransportError> {
+        let mut out = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let addr = self
+                .topology
+                .address_of(&spec.relay_id)
+                .ok_or(TransportError::UnknownRelay(spec.relay_id))?
+                .clone();
+            out.push(RemoteTxPath {
+                spec: *spec,
+                relay_addr: addr,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn close_rx_paths(&self, rx_paths: &[OpenedRxPath]) {
+        for p in rx_paths {
+            if let Ok(enc) = (RelayMessage::CloseChannel {
+                token: p.spec.token,
+                close_secret: p.close_secret,
+            })
+            .encode()
+            {
+                let _ = self
+                    .gateway_pool
+                    .send_anonymous_via(p.gateway_idx, &p.relay_addr, enc, 0)
+                    .await;
+            }
+        }
+    }
+}
+
+/// Anonymous P2P transport endpoint managing a multi-gateway `GatewayPool`,
+/// deterministic HRW discovery, blind session multiplexing, and WakeCapsule handoff.
+pub struct BlindEndpoint {
+    core: Arc<EndpointCore>,
+    demux_task: JoinHandle<()>,
+}
+
+impl fmt::Debug for BlindEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlindEndpoint")
+            .field("peer_id", &self.core.identity.peer_id())
+            .field("epoch_id", &self.core.topology.epoch_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BlindEndpoint {
+    /// Initialize a `BlindEndpoint` backed by `backend` with a multi-gateway `GatewayPool`.
+    pub async fn new(
+        identity: IdentityKeypair,
+        topology: EpochTopology,
+        backend: Arc<dyn MixnetBackend>,
+        config: TransportConfig,
+    ) -> Result<Self, TransportError> {
+        let gateway_pool = Arc::new(GatewayPool::new(backend, config.gateway_pool).await?);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let core = Arc::new(EndpointCore {
+            identity,
+            topology,
+            config,
+            gateway_pool,
+            demux: Mutex::new(DemuxTables::new()),
+            shutdown_tx,
+            shutdown_rx: shutdown_rx.clone(),
+        });
+
+        let demux_task = spawn_demux_loop(Arc::clone(&core), shutdown_rx);
+        Ok(Self { core, demux_task })
+    }
+
+    /// Return this endpoint's long-term `PeerId`.
+    pub fn peer_id(&self) -> PeerId {
+        self.core.identity.peer_id()
+    }
+
+    /// Return the active `EpochTopology`.
+    pub fn topology(&self) -> &EpochTopology {
+        &self.core.topology
+    }
+
+    /// Return the `GatewayPool` managing this endpoint's ephemeral mixnet clients.
+    pub fn gateway_pool(&self) -> &Arc<GatewayPool> {
+        &self.core.gateway_pool
+    }
+
+    /// Bind a [`BlindListener`] by registering blinded `OpenIntro` slots at this
+    /// peer's `k = 3` deterministic HRW epoch rendezvous nodes and automatically
+    /// polling for queued `WakeCapsule`s.
+    pub async fn listen(&self) -> Result<BlindListener, TransportError> {
+        let blinded_kp = self.core.identity.derive_blinded(
+            self.core.topology.epoch_id(),
+            &self.core.topology.epoch_seed(),
+        )?;
+        let blinded_id = blinded_kp.blinded_peer_id();
+        let rendezvous = self
+            .core
+            .topology
+            .rendezvous_nodes_for_blinded(&blinded_id, self.core.config.rendezvous_k);
+
+        let (intro_tx, intro_rx) = mpsc::channel(self.core.config.accept_queue_capacity * 2);
+        {
+            let mut d = self
+                .core
+                .demux
+                .lock()
+                .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
+            d.intro_inbound_tx = Some(intro_tx);
+        }
+
+        let pool_size = self.core.gateway_pool.pool_size().await.max(1);
+        let epoch_id = self.core.topology.epoch_id();
+        let epoch_seed = self.core.topology.epoch_seed();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, relay) in rendezvous.iter().cloned().enumerate() {
+            let core = Arc::clone(&self.core);
+            join_set.spawn(async move {
+                let bkp = core.identity.derive_blinded(epoch_id, &epoch_seed)?;
+                core.open_intro_slot(&relay, &bkp, idx % pool_size).await
+            });
+        }
+
+        let mut opened_count = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            if matches!(res, Ok(Ok(()))) {
+                opened_count += 1;
+            }
+        }
+        if opened_count == 0 {
+            return Err(TransportError::Timeout(
+                "failed to open intro slot at any HRW rendezvous relay",
+            ));
+        }
+
+        let (accept_tx, accept_rx) = mpsc::channel(self.core.config.accept_queue_capacity);
+        let listener_task = spawn_listener_accept_loop(
+            Arc::clone(&self.core),
+            blinded_kp,
+            rendezvous.clone(),
+            intro_rx,
+            accept_tx,
+            self.core.shutdown_rx.clone(),
+        );
+
+        Ok(BlindListener {
+            local_peer_id: self.core.identity.peer_id(),
+            blinded_peer_id: blinded_id,
+            rendezvous_relays: rendezvous,
+            accept_rx,
+            _listener_task: listener_task,
+        })
+    }
+
+    /// Dial `remote_peer` using default traffic profile and empty ALPN.
+    pub async fn dial(&self, remote_peer: PeerId) -> Result<BlindStream, TransportError> {
+        self.dial_with_profile(remote_peer, self.core.config.default_profile, Vec::new())
+            .await
+    }
+
+    /// Dial `remote_peer` via deterministic HRW epoch rendezvous + 1-RTT `Noise_IK`,
+    /// automatically falling back to depositing an encrypted `WakeCapsule` across
+    /// `k = 3` HRW nodes when `enable_wake_capsule_fallback` is enabled and the peer is offline.
+    pub async fn dial_with_profile(
+        &self,
+        remote_peer: PeerId,
+        traffic_profile: TrafficProfile,
+        alpn: Vec<u8>,
+    ) -> Result<BlindStream, TransportError> {
+        traffic_profile.validate()?;
+
+        // 1. Open our own blind Rx paths (`paths_per_direction` distinct relays).
+        let rx_paths = self
+            .core
+            .open_disjoint_rx_paths(self.core.config.paths_per_direction, &HashSet::new())
+            .await?;
+
+        let mut session_id = [0u8; 16];
+        OsRng.fill_bytes(&mut session_id);
+
+        let intro = IntroDescriptor {
+            version: WIRE_PROTOCOL_VERSION,
+            initiator_peer_id: self.core.identity.peer_id(),
+            session_id,
+            epoch_id: self.core.topology.epoch_id(),
+            return_paths: rx_paths.iter().map(|p| p.spec).collect(),
+            traffic_profile,
+            alpn,
+        };
+        let intro_bytes = intro.encode()?;
+
+        // 2. Construct live Noise_IK message 1 padded to exact FIXED_FRAME_SIZE (1544 B) FixedWireFrame.
+        let mut hs = NoiseHandshake::new_ik_initiator(
+            &self.core.identity,
+            &remote_peer,
+            SESSION_HANDSHAKE_PROLOGUE,
+        )?;
+        let m1_raw = hs.write_message(&intro_bytes)?;
+        let m1_frame = FixedWireFrame::pack_handshake(&m1_raw, &mut OsRng)?;
+
+        // 3. Register a temporary oneshot waiter on all of our Rx tokens to catch responder's reply.
+        let (m2_tx, mut m2_rx) = oneshot::channel::<FixedWireFrame>();
+        let pending_handle = Arc::new(Mutex::new(PendingDialHandshake { m2_tx: Some(m2_tx) }));
+        {
+            let mut d = self
+                .core
+                .demux
+                .lock()
+                .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
+            for p in &rx_paths {
+                d.pending_dials
+                    .insert(p.spec.token, Arc::clone(&pending_handle));
+            }
+        }
+
+        // 4. Deterministically locate remote_peer's k=3 HRW rendezvous nodes (ZERO DHT lookups!).
+        let (blinded_target, rendezvous_nodes) = self
+            .core
+            .topology
+            .rendezvous_nodes(&remote_peer, self.core.config.rendezvous_k)?;
+
+        let deliver_msg = RelayMessage::DeliverIntro {
+            blinded_target,
+            epoch_id: self.core.topology.epoch_id(),
+            frame: m1_frame,
+        }
+        .encode()?;
+
+        let deadline = Instant::now() + self.core.config.dial_timeout;
+        let mut offline_nodes: HashSet<RelayId> = HashSet::new();
+        let mut m2_frame_opt: Option<FixedWireFrame> = None;
+        let mut peer_offline = false;
+        let mut node_cursor = 0usize;
+
+        while Instant::now() < deadline {
+            let target_relay = &rendezvous_nodes[node_cursor % rendezvous_nodes.len()];
+            node_cursor = node_cursor.wrapping_add(1);
+
+            let (ack_tx, ack_rx) = oneshot::channel();
+            {
+                if let Ok(mut d) = self.core.demux.lock() {
+                    d.deliver_intro_waiters
+                        .entry(blinded_target)
+                        .or_default()
+                        .push(ack_tx);
+                }
+            }
+
+            let _ = self
+                .core
+                .gateway_pool
+                .send_anonymous(&target_relay.address, deliver_msg.clone(), 1)
+                .await;
+
+            let mut retry_sleep =
+                Box::pin(tokio::time::sleep(self.core.config.control_retry_interval));
+            tokio::pin!(ack_rx);
+
+            let mut got_ack = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    m2_res = &mut m2_rx => {
+                        if let Ok(frame) = m2_res {
+                            m2_frame_opt = Some(frame);
+                        }
+                        break;
+                    }
+                    ack_res = &mut ack_rx, if !got_ack => {
+                        got_ack = true;
+                        if let Ok(info) = ack_res {
+                            if info.delivered {
+                                offline_nodes.clear();
+                                // Relay confirmed m1 was forwarded to the listener's intro slot;
+                                // give the responder ample time to open its disjoint Rx channels
+                                // and return Noise_IK m2 before consuming another intro SURB.
+                                let extended = self.core.config.control_retry_interval * 3;
+                                retry_sleep.as_mut().reset(Instant::now() + extended);
+                            } else if info.reject_reason == Some(RelayRejectReason::PeerOffline) {
+                                offline_nodes.insert(target_relay.relay_id);
+                                if offline_nodes.len() >= rendezvous_nodes.len() {
+                                    peer_offline = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ = &mut retry_sleep => {
+                        break;
+                    }
+                }
+            }
+
+            if m2_frame_opt.is_some() || peer_offline {
+                break;
+            }
+        }
+
+        // 5A. Live intro succeeded!
+        if let Some(m2_frame) = m2_frame_opt {
+            self.clear_pending_dial_tokens(&rx_paths);
+            return self
+                .finish_live_dial(hs, m2_frame, session_id, remote_peer, rx_paths)
+                .await;
+        }
+
+        // 5B. Peer is offline (or live intro timed out) — check WakeCapsule fallback!
+        if !self.core.config.enable_wake_capsule_fallback {
+            self.cleanup_pending_dial(&rx_paths).await;
+            return if peer_offline {
+                Err(TransportError::PeerOffline)
+            } else {
+                Err(TransportError::Timeout("waiting for responder IntroAccept"))
+            };
+        }
+
+        debug!(
+            target = %remote_peer,
+            rendezvous_count = rendezvous_nodes.len(),
+            "live intro unreachable; depositing encrypted WakeCapsule across HRW slots"
+        );
+
+        let mut capsule_id = [0u8; 16];
+        OsRng.fill_bytes(&mut capsule_id);
+        let capsule = WakeCapsule::seal_intro(
+            &self.core.identity,
+            &remote_peer,
+            self.core.topology.epoch_id(),
+            blinded_target,
+            capsule_id,
+            self.core.config.wake_capsule_ttl_secs,
+            &intro,
+        )?;
+
+        let mut deposited = 0usize;
+        for relay in &rendezvous_nodes {
+            if self
+                .core
+                .deposit_wake_capsule_at(relay, &capsule)
+                .await
+                .is_ok()
+            {
+                deposited += 1;
+            }
+        }
+        if deposited == 0 {
+            self.cleanup_pending_dial(&rx_paths).await;
+            return Err(TransportError::Timeout(
+                "failed to deposit WakeCapsule at any HRW rendezvous relay",
+            ));
+        }
+
+        // Wait for woken peer's reverse Noise_IK m1 on our open Rx paths, refreshing SURBs
+        // periodically so channels stay alive during long sleeps!
+        let wake_deadline = Instant::now() + self.core.config.wake_wait_timeout;
+        let mut last_refresh = Instant::now();
+        let mut rev_m1_opt = None;
+
+        while Instant::now() < wake_deadline {
+            let remaining = wake_deadline.saturating_duration_since(Instant::now());
+            let step = remaining.min(
+                self.core
+                    .config
+                    .surb_refresh_interval
+                    .max(Duration::from_millis(500)),
+            );
+            match tokio::time::timeout(step, &mut m2_rx).await {
+                Ok(Ok(frame)) => {
+                    rev_m1_opt = Some(frame);
+                    break;
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if last_refresh.elapsed() >= self.core.config.surb_refresh_interval {
+                        last_refresh = Instant::now();
+                        for p in &rx_paths {
+                            if let Ok(enc) = (RelayMessage::ReplenishSurbs {
+                                token: p.spec.token,
+                                surb_count: 8,
+                            })
+                            .encode()
+                            {
+                                let _ = self
+                                    .core
+                                    .gateway_pool
+                                    .send_anonymous_via(p.gateway_idx, &p.relay_addr, enc, 8)
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.clear_pending_dial_tokens(&rx_paths);
+
+        let Some(rev_m1_frame) = rev_m1_opt else {
+            self.core.close_rx_paths(&rx_paths).await;
+            return Err(TransportError::Timeout(
+                "timed out waiting for offline peer to wake from WakeCapsule",
+            ));
+        };
+
+        // Peer may have answered EITHER via reverse wake Noise_IK (normal wake path) OR via
+        // live Noise_IK m2 if peer came online right as WakeCapsule was being deposited!
+        if let Ok(rev_stream) = self
+            .try_finish_wake_reverse_dial(&rev_m1_frame, session_id, remote_peer, &rx_paths)
+            .await
+        {
+            return Ok(rev_stream);
+        }
+
+        // Fallback check: try live m2 if peer happened to respond via live intro.
+        self.finish_live_dial(hs, rev_m1_frame, session_id, remote_peer, rx_paths)
+            .await
+    }
+
+    async fn finish_live_dial(
+        &self,
+        mut hs: NoiseHandshake,
+        m2_frame: FixedWireFrame,
+        session_id: [u8; 16],
+        remote_peer: PeerId,
+        rx_paths: Vec<OpenedRxPath>,
+    ) -> Result<BlindStream, TransportError> {
+        let m2_raw = m2_frame.unpack_handshake()?;
+        let accept_bytes = hs.read_message(m2_raw)?;
+        hs.verify_remote_peer(&remote_peer)?;
+
+        let accept_frame = wire::SessionFrame::decode_bounded(&accept_bytes)?;
+        let wire::SessionFrame::Control(ControlFrame::IntroAccept {
+            session_id: resp_sid,
+            responder_peer_id,
+            return_paths: peer_rx_specs,
+            accepted_profile,
+        }) = accept_frame
+        else {
+            self.core.close_rx_paths(&rx_paths).await;
+            return Err(TransportError::Protocol(
+                "expected ControlFrame::IntroAccept in Noise m2",
+            ));
+        };
+
+        if resp_sid != session_id || responder_peer_id != remote_peer {
+            self.core.close_rx_paths(&rx_paths).await;
+            return Err(TransportError::Protocol(
+                "IntroAccept session_id or responder_peer_id mismatch",
+            ));
+        }
+
+        let tx_relay_ids: Vec<RelayId> = peer_rx_specs.iter().map(|p| p.relay_id).collect();
+        let rx_relay_ids: Vec<RelayId> = rx_paths.iter().map(|p| p.spec.relay_id).collect();
+        if let Err(err) = self
+            .core
+            .topology
+            .verify_disjoint(&tx_relay_ids, &rx_relay_ids)
+        {
+            self.core.close_rx_paths(&rx_paths).await;
+            return Err(err);
+        }
+
+        let tx_paths = self.core.resolve_remote_paths(&peer_rx_specs)?;
+        let noise = hs.into_transport()?;
+        let (session_tx, inbound_rx) = self.core.register_session_tokens(&rx_paths);
+        let path_opener = self.core.make_path_opener_callback(session_tx);
+
+        Ok(spawn_session(SessionSpawnParams {
+            local_peer_id: self.core.identity.peer_id(),
+            remote_peer_id: remote_peer,
+            session_id,
+            topology: self.core.topology.clone(),
+            noise,
+            tx_paths,
+            rx_paths,
+            profile: accepted_profile,
+            config: self.core.config.clone(),
+            gateway_pool: Arc::clone(&self.core.gateway_pool),
+            inbound_rx,
+            endpoint_shutdown: self.core.shutdown_rx.clone(),
+            on_close_tokens: self.core.make_token_cleanup_callback(),
+            path_opener,
+            responder_m2_resend: None,
+            send_initial_ack: true,
+        }))
+    }
+
+    async fn try_finish_wake_reverse_dial(
+        &self,
+        rev_m1_frame: &FixedWireFrame,
+        session_id: [u8; 16],
+        remote_peer: PeerId,
+        rx_paths: &[OpenedRxPath],
+    ) -> Result<BlindStream, TransportError> {
+        let rev_m1_raw = rev_m1_frame.unpack_handshake()?;
+        let mut rev_hs =
+            NoiseHandshake::new_ik_responder(&self.core.identity, WAKE_REVERSE_HANDSHAKE_PROLOGUE)?;
+        let accept_bytes = rev_hs.read_message(rev_m1_raw)?;
+        rev_hs.verify_remote_peer(&remote_peer)?;
+
+        let accept_frame = wire::SessionFrame::decode_bounded(&accept_bytes)?;
+        let wire::SessionFrame::Control(ControlFrame::IntroAccept {
+            session_id: resp_sid,
+            responder_peer_id,
+            return_paths: peer_rx_specs,
+            accepted_profile,
+        }) = accept_frame
+        else {
+            return Err(TransportError::Protocol(
+                "expected ControlFrame::IntroAccept in reverse wake m1",
+            ));
+        };
+
+        if resp_sid != session_id || responder_peer_id != remote_peer {
+            return Err(TransportError::Protocol(
+                "reverse wake IntroAccept session_id or responder_peer_id mismatch",
+            ));
+        }
+
+        let tx_relay_ids: Vec<RelayId> = peer_rx_specs.iter().map(|p| p.relay_id).collect();
+        let rx_relay_ids: Vec<RelayId> = rx_paths.iter().map(|p| p.spec.relay_id).collect();
+        self.core
+            .topology
+            .verify_disjoint(&tx_relay_ids, &rx_relay_ids)?;
+
+        let tx_paths = self.core.resolve_remote_paths(&peer_rx_specs)?;
+
+        // Send reverse Noise_IK m2 across ALL of woken peer's Rx paths!
+        let rev_m2_raw = rev_hs.write_message(b"wake-ack")?;
+        let rev_m2_frame = FixedWireFrame::pack_handshake(&rev_m2_raw, &mut OsRng)?;
+        let noise = rev_hs.into_transport()?;
+
+        let (session_tx, inbound_rx) = self.core.register_session_tokens(rx_paths);
+        let path_opener = self.core.make_path_opener_callback(session_tx);
+
+        for tx in &tx_paths {
+            if let Ok(enc) = (RelayMessage::ForwardCell {
+                token: tx.spec.token,
+                frame: rev_m2_frame.clone(),
+            })
+            .encode()
+            {
+                let _ = self
+                    .core
+                    .gateway_pool
+                    .send_anonymous(&tx.relay_addr, enc, 0)
+                    .await;
+            }
+        }
+
+        Ok(spawn_session(SessionSpawnParams {
+            local_peer_id: self.core.identity.peer_id(),
+            remote_peer_id: remote_peer,
+            session_id,
+            topology: self.core.topology.clone(),
+            noise,
+            tx_paths,
+            rx_paths: rx_paths.to_vec(),
+            profile: accepted_profile,
+            config: self.core.config.clone(),
+            gateway_pool: Arc::clone(&self.core.gateway_pool),
+            inbound_rx,
+            endpoint_shutdown: self.core.shutdown_rx.clone(),
+            on_close_tokens: self.core.make_token_cleanup_callback(),
+            path_opener,
+            responder_m2_resend: Some(rev_m2_frame),
+            send_initial_ack: false,
+        }))
+    }
+
+    fn clear_pending_dial_tokens(&self, rx_paths: &[OpenedRxPath]) {
+        if let Ok(mut d) = self.core.demux.lock() {
+            for p in rx_paths {
+                d.pending_dials.remove(&p.spec.token);
+            }
+        }
+    }
+
+    async fn cleanup_pending_dial(&self, rx_paths: &[OpenedRxPath]) {
+        self.clear_pending_dial_tokens(rx_paths);
+        self.core.close_rx_paths(rx_paths).await;
+    }
+
+    /// Gracefully shut down this endpoint, all active sessions, and its `GatewayPool`.
+    pub async fn shutdown(self) {
+        let _ = self.core.shutdown_tx.send(true);
+        // Allow active SessionEngine tasks to flush authenticated `CloseChannel`
+        // frames into the gateway pool before disconnecting ephemeral Nym clients.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.core.gateway_pool.shutdown().await;
+        let _ = self.demux_task.await;
+    }
+}
+
+/// Listener accepting incoming mutually anonymous [`BlindStream`] connections
+/// (both live intro handshakes and woken `WakeCapsule` reverse handshakes).
+pub struct BlindListener {
+    local_peer_id: PeerId,
+    blinded_peer_id: BlindedPeerId,
+    rendezvous_relays: Vec<RelayDescriptor>,
+    accept_rx: mpsc::Receiver<BlindStream>,
+    _listener_task: JoinHandle<()>,
+}
+
+impl fmt::Debug for BlindListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlindListener")
+            .field("local_peer_id", &self.local_peer_id)
+            .field("blinded_peer_id", &self.blinded_peer_id)
+            .field("rendezvous_count", &self.rendezvous_relays.len())
+            .finish()
+    }
+}
+
+impl BlindListener {
+    /// Local peer identity of this listener.
+    pub fn local_peer_id(&self) -> PeerId {
+        self.local_peer_id
+    }
+
+    /// Epoch-blinded identity published at the `k = 3` deterministic HRW rendezvous nodes.
+    pub fn blinded_peer_id(&self) -> BlindedPeerId {
+        self.blinded_peer_id
+    }
+
+    /// Deterministic HRW epoch rendezvous nodes hosting this listener's intro & wake slots.
+    pub fn rendezvous_relays(&self) -> &[RelayDescriptor] {
+        &self.rendezvous_relays
+    }
+
+    /// Accept the next mutually authenticated, disjoint split-path [`BlindStream`].
+    pub async fn accept(&mut self) -> Result<BlindStream, TransportError> {
+        self.accept_rx.recv().await.ok_or(TransportError::Closed)
+    }
+}
+
+fn spawn_demux_loop(
+    core: Arc<EndpointCore>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                pkt = core.gateway_pool.recv() => {
+                    let Ok(raw) = pkt else {
+                        break;
+                    };
+                    let Ok(msg) = RelayMessage::decode(&raw) else {
+                        trace!("endpoint demux dropped malformed RelayMessage");
+                        continue;
+                    };
+                    route_inbound_message(&core, msg);
+                }
+            }
+        }
+    })
+}
+
+fn deliver_to_live_waiter<T>(waiters: &mut Vec<oneshot::Sender<T>>, value: T) {
+    let mut pending = Some(value);
+    while !waiters.is_empty() {
+        let waiter = waiters.remove(0);
+        if let Some(val) = pending.take() {
+            match waiter.send(val) {
+                Ok(()) => break,
+                Err(returned) => {
+                    pending = Some(returned);
+                }
+            }
+        }
+    }
+}
+
+fn route_inbound_message(core: &Arc<EndpointCore>, msg: RelayMessage) {
+    let Ok(mut d) = core.demux.lock() else {
+        return;
+    };
+
+    match msg {
+        RelayMessage::OpenChannelAck {
+            token,
+            accepted,
+            current_difficulty_bits,
+            reject_reason,
+            ..
+        } => {
+            if let Some(waiter) = d.open_channel_waiters.remove(&token) {
+                let _ = waiter.send(OpenChannelAckInfo {
+                    accepted,
+                    current_difficulty_bits,
+                    reject_reason,
+                });
+            }
+        }
+        RelayMessage::OpenIntroAck {
+            blinded_peer_id,
+            accepted,
+            current_difficulty_bits,
+            reject_reason,
+            ..
+        } => {
+            if let Some(waiters) = d.open_intro_waiters.get_mut(&blinded_peer_id) {
+                deliver_to_live_waiter(
+                    waiters,
+                    OpenIntroAckInfo {
+                        accepted,
+                        current_difficulty_bits,
+                        reject_reason,
+                    },
+                );
+                if waiters.is_empty() {
+                    d.open_intro_waiters.remove(&blinded_peer_id);
+                }
+            }
+        }
+        RelayMessage::DeliverIntroAck {
+            blinded_target,
+            delivered,
+            reject_reason,
+        } => {
+            if let Some(waiters) = d.deliver_intro_waiters.get_mut(&blinded_target) {
+                deliver_to_live_waiter(
+                    waiters,
+                    DeliverIntroAckInfo {
+                        delivered,
+                        reject_reason,
+                    },
+                );
+                if waiters.is_empty() {
+                    d.deliver_intro_waiters.remove(&blinded_target);
+                }
+            }
+        }
+        RelayMessage::DepositWakeAck {
+            capsule_id,
+            accepted,
+            current_difficulty_bits,
+            reject_reason,
+        } => {
+            if let Some(waiters) = d.deposit_wake_waiters.get_mut(&capsule_id) {
+                deliver_to_live_waiter(
+                    waiters,
+                    DepositWakeAckInfo {
+                        accepted,
+                        current_difficulty_bits,
+                        reject_reason,
+                    },
+                );
+                if waiters.is_empty() {
+                    d.deposit_wake_waiters.remove(&capsule_id);
+                }
+            }
+        }
+        RelayMessage::PollWakeResponse {
+            blinded_target,
+            capsules,
+        } => {
+            if let Some(waiters) = d.poll_wake_waiters.get_mut(&blinded_target) {
+                deliver_to_live_waiter(waiters, capsules);
+                if waiters.is_empty() {
+                    d.poll_wake_waiters.remove(&blinded_target);
+                }
+            }
+        }
+        RelayMessage::DeliverIntro {
+            blinded_target,
+            epoch_id,
+            frame,
+        } => {
+            if let Some(ref tx) = d.intro_inbound_tx {
+                let _ = tx.try_send((blinded_target, epoch_id, frame));
+            }
+        }
+        RelayMessage::ForwardCell { token, frame } => {
+            if frame.frame_type() == FixedFrameType::NoiseHandshake {
+                if let Some(pending) = d.pending_dials.get(&token) {
+                    if let Ok(mut guard) = pending.lock() {
+                        if let Some(tx) = guard.m2_tx.take() {
+                            let _ = tx.send(frame);
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(session_tx) = d.sessions_by_token.get(&token) {
+                let _ = session_tx.try_send(SessionInbound::Cell {
+                    token,
+                    frame: Box::new(frame),
+                });
+            }
+        }
+        RelayMessage::ReplenishSurbsAck {
+            token,
+            remaining_surbs,
+        } => {
+            if let Some(session_tx) = d.sessions_by_token.get(&token) {
+                let _ = session_tx.try_send(SessionInbound::ReplenishAck {
+                    token,
+                    remaining_surbs,
+                });
+            }
+        }
+        RelayMessage::OpenChannel { .. }
+        | RelayMessage::ReplenishSurbs { .. }
+        | RelayMessage::CloseChannel { .. }
+        | RelayMessage::OpenIntro { .. }
+        | RelayMessage::DepositWakeCapsule { .. }
+        | RelayMessage::PollWakeCapsules { .. } => {}
+    }
+}
+
+struct CachedIntroAccept {
+    m2_frame: FixedWireFrame,
+    return_targets: Vec<(MixnetAddress, RendezvousToken)>,
+}
+
+struct ListenerSharedState {
+    seen_sessions: HashMap<[u8; 16], Option<CachedIntroAccept>>,
+    seen_wake_capsules: HashSet<[u8; 16]>,
+    seen_wake_sessions: HashSet<[u8; 16]>,
+}
+
+impl ListenerSharedState {
+    fn new() -> Self {
+        Self {
+            seen_sessions: HashMap::new(),
+            seen_wake_capsules: HashSet::new(),
+            seen_wake_sessions: HashSet::new(),
+        }
+    }
+}
+
+fn spawn_listener_accept_loop(
+    core: Arc<EndpointCore>,
+    blinded_kp: BlindedKeypair,
+    rendezvous_relays: Vec<RelayDescriptor>,
+    mut intro_rx: mpsc::Receiver<(BlindedPeerId, u64, FixedWireFrame)>,
+    accept_tx: mpsc::Sender<BlindStream>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let shared = Arc::new(Mutex::new(ListenerSharedState::new()));
+
+    // Run WakeCapsule polling in an independent background task so slow or unresponsive
+    // `PollWakeResponse` calls NEVER block `intro_rx.recv()` on live incoming handshakes!
+    let wake_core = Arc::clone(&core);
+    let wake_shared = Arc::clone(&shared);
+    let wake_relays = rendezvous_relays.clone();
+    let wake_accept_tx = accept_tx.clone();
+    let mut wake_shutdown_rx = shutdown_rx.clone();
+    let wake_task = tokio::spawn(async move {
+        let poll_period = wake_core
+            .config
+            .wake_poll_interval
+            .max(Duration::from_millis(50));
+        let mut wake_poll_ticker = tokio::time::interval_at(
+            Instant::now() + Duration::from_secs(2).min(poll_period),
+            poll_period,
+        );
+        wake_poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                changed = wake_shutdown_rx.changed() => {
+                    if changed.is_err() || *wake_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = wake_poll_ticker.tick() => {
+                    poll_and_spawn_wake_sessions(
+                        &wake_core,
+                        &blinded_kp,
+                        &wake_relays,
+                        &wake_shared,
+                        &wake_accept_tx,
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut last_intro_restock = Instant::now();
+
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                incoming = intro_rx.recv() => {
+                    let Some((_blinded_target, epoch_id, frame)) = incoming else {
+                        break;
+                    };
+                    if epoch_id != core.topology.epoch_id() {
+                        continue;
+                    }
+                    let Ok(m1_raw) = frame.unpack_handshake() else {
+                        continue;
+                    };
+                    let Ok(mut hs) = NoiseHandshake::new_ik_responder(
+                        &core.identity,
+                        SESSION_HANDSHAKE_PROLOGUE,
+                    ) else {
+                        continue;
+                    };
+                    let Ok(intro_bytes) = hs.read_message(m1_raw) else {
+                        trace!("listener rejected unauthenticated Noise_IK m1");
+                        continue;
+                    };
+                    let Ok(intro) = IntroDescriptor::decode(&intro_bytes) else {
+                        continue;
+                    };
+                    if hs.verify_remote_peer(&intro.initiator_peer_id).is_err() {
+                        warn!("listener rejected IntroDescriptor with mismatched PeerId");
+                        continue;
+                    }
+
+                    // Atomically deduplicate live intros (including ones currently opening Rx paths).
+                    let existing_cached = {
+                        let Ok(mut state) = shared.lock() else {
+                            continue;
+                        };
+                        if state.seen_wake_sessions.contains(&intro.session_id) {
+                            continue;
+                        }
+                        if let Some(entry) = state.seen_sessions.get(&intro.session_id) {
+                            match entry {
+                                Some(cached) => Some((
+                                    cached.m2_frame.clone(),
+                                    cached.return_targets.clone(),
+                                )),
+                                // Handshake for this session_id is already in progress.
+                                None => continue,
+                            }
+                        } else {
+                            if state.seen_sessions.len() >= 256 {
+                                state.seen_sessions.clear();
+                            }
+                            state.seen_sessions.insert(intro.session_id, None);
+                            None
+                        }
+                    };
+
+                    if let Some((m2_frame, return_targets)) = existing_cached {
+                        let resend_core = Arc::clone(&core);
+                        tokio::spawn(async move {
+                            for (addr, token) in return_targets {
+                                if let Ok(enc) = (RelayMessage::ForwardCell {
+                                    token,
+                                    frame: m2_frame.clone(),
+                                })
+                                .encode()
+                                {
+                                    let _ = resend_core
+                                        .gateway_pool
+                                        .send_anonymous(&addr, enc, 0)
+                                        .await;
+                                }
+                            }
+                        });
+                        continue;
+                    }
+
+                    // Spawn handshake completion concurrently so `intro_rx.recv()` stays non-blocking.
+                    let hs_core = Arc::clone(&core);
+                    let hs_shared = Arc::clone(&shared);
+                    let hs_accept_tx = accept_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(tx_paths) = hs_core.resolve_remote_paths(&intro.return_paths) else {
+                            if let Ok(mut s) = hs_shared.lock() {
+                                s.seen_sessions.remove(&intro.session_id);
+                            }
+                            return;
+                        };
+
+                        let excluded: HashSet<RelayId> =
+                            intro.return_paths.iter().map(|p| p.relay_id).collect();
+                        let rx_paths = match hs_core
+                            .open_disjoint_rx_paths(hs_core.config.paths_per_direction, &excluded)
+                            .await
+                        {
+                            Ok(paths) => paths,
+                            Err(err) => {
+                                debug!(error = %err, "listener failed opening disjoint Rx paths");
+                                if let Ok(mut s) = hs_shared.lock() {
+                                    s.seen_sessions.remove(&intro.session_id);
+                                }
+                                return;
+                            }
+                        };
+
+                        let accept_ctrl = wire::SessionFrame::Control(ControlFrame::IntroAccept {
+                            session_id: intro.session_id,
+                            responder_peer_id: hs_core.identity.peer_id(),
+                            return_paths: rx_paths.iter().map(|p| p.spec).collect(),
+                            accepted_profile: intro.traffic_profile,
+                        });
+                        let Ok(accept_bytes) = accept_ctrl.encode_bounded() else {
+                            hs_core.close_rx_paths(&rx_paths).await;
+                            if let Ok(mut s) = hs_shared.lock() {
+                                s.seen_sessions.remove(&intro.session_id);
+                            }
+                            return;
+                        };
+                        let Ok(m2_raw) = hs.write_message(&accept_bytes) else {
+                            hs_core.close_rx_paths(&rx_paths).await;
+                            if let Ok(mut s) = hs_shared.lock() {
+                                s.seen_sessions.remove(&intro.session_id);
+                            }
+                            return;
+                        };
+                        let Ok(m2_frame) = FixedWireFrame::pack_handshake(&m2_raw, &mut OsRng)
+                        else {
+                            hs_core.close_rx_paths(&rx_paths).await;
+                            if let Ok(mut s) = hs_shared.lock() {
+                                s.seen_sessions.remove(&intro.session_id);
+                            }
+                            return;
+                        };
+                        let Ok(noise) = hs.into_transport() else {
+                            hs_core.close_rx_paths(&rx_paths).await;
+                            if let Ok(mut s) = hs_shared.lock() {
+                                s.seen_sessions.remove(&intro.session_id);
+                            }
+                            return;
+                        };
+
+                        let (session_tx, inbound_rx) = hs_core.register_session_tokens(&rx_paths);
+                        let path_opener = hs_core.make_path_opener_callback(session_tx);
+
+                        let return_targets: Vec<(MixnetAddress, RendezvousToken)> = tx_paths
+                            .iter()
+                            .map(|p| (p.relay_addr.clone(), p.spec.token))
+                            .collect();
+                        for (addr, token) in &return_targets {
+                            if let Ok(enc) = (RelayMessage::ForwardCell {
+                                token: *token,
+                                frame: m2_frame.clone(),
+                            })
+                            .encode()
+                            {
+                                let _ = hs_core.gateway_pool.send_anonymous(addr, enc, 0).await;
+                            }
+                        }
+
+                        if let Ok(mut s) = hs_shared.lock() {
+                            s.seen_sessions.insert(
+                                intro.session_id,
+                                Some(CachedIntroAccept {
+                                    m2_frame: m2_frame.clone(),
+                                    return_targets,
+                                }),
+                            );
+                        }
+
+                        let stream = spawn_session(SessionSpawnParams {
+                            local_peer_id: hs_core.identity.peer_id(),
+                            remote_peer_id: intro.initiator_peer_id,
+                            session_id: intro.session_id,
+                            topology: hs_core.topology.clone(),
+                            noise,
+                            tx_paths,
+                            rx_paths,
+                            profile: intro.traffic_profile,
+                            config: hs_core.config.clone(),
+                            gateway_pool: Arc::clone(&hs_core.gateway_pool),
+                            inbound_rx,
+                            endpoint_shutdown: hs_core.shutdown_rx.clone(),
+                            on_close_tokens: hs_core.make_token_cleanup_callback(),
+                            path_opener,
+                            responder_m2_resend: Some(m2_frame),
+                            send_initial_ack: false,
+                        });
+
+                        let _ = hs_accept_tx.send(stream).await;
+                    });
+
+                    // Periodically restock OpenIntro SURBs across k=3 HRW relays in the background
+                    // so multi-connection listeners never exhaust intro SURBs.
+                    if last_intro_restock.elapsed() >= Duration::from_secs(15) {
+                        last_intro_restock = Instant::now();
+                        let restock_core = Arc::clone(&core);
+                        let restock_relays = rendezvous_relays.clone();
+                        tokio::spawn(async move {
+                            let epoch_id = restock_core.topology.epoch_id();
+                            let epoch_seed = restock_core.topology.epoch_seed();
+                            let pool_size = restock_core.gateway_pool.pool_size().await.max(1);
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for (idx, relay) in restock_relays.into_iter().enumerate() {
+                                let c = Arc::clone(&restock_core);
+                                join_set.spawn(async move {
+                                    if let Ok(bkp) = c.identity.derive_blinded(epoch_id, &epoch_seed)
+                                    {
+                                        let _ = c.open_intro_slot(&relay, &bkp, idx % pool_size).await;
+                                    }
+                                });
+                            }
+                            while join_set.join_next().await.is_some() {}
+                        });
+                    }
+                }
+            }
+        }
+        wake_task.abort();
+    })
+}
+
+/// Poll ALL `k` deterministic HRW rendezvous nodes concurrently for queued `WakeCapsule`s,
+/// strictly deduplicate identical capsules fetched across multiple nodes by
+/// `capsule_id` and `session_id`, and spawn one reverse live handshake per unique wake.
+async fn poll_and_spawn_wake_sessions(
+    core: &Arc<EndpointCore>,
+    blinded_kp: &BlindedKeypair,
+    rendezvous_relays: &[RelayDescriptor],
+    shared: &Arc<Mutex<ListenerSharedState>>,
+    accept_tx: &mpsc::Sender<BlindStream>,
+) {
+    let epoch_id = core.topology.epoch_id();
+    let epoch_seed = core.topology.epoch_seed();
+    let _ = blinded_kp;
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for relay in rendezvous_relays {
+        let relay = relay.clone();
+        let c = Arc::clone(core);
+        join_set.spawn(async move {
+            let bkp = c.identity.derive_blinded(epoch_id, &epoch_seed).ok()?;
+            c.poll_wake_capsules_at(&relay, &bkp).await.ok()
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        let Ok(Some(capsules)) = joined else {
+            continue;
+        };
+        for capsule in capsules {
+            // Deduplicate identical capsules replicated across all k=3 HRW relays!
+            {
+                let Ok(mut state) = shared.lock() else {
+                    continue;
+                };
+                if !state.seen_wake_capsules.insert(capsule.capsule_id) {
+                    continue;
+                }
+                if state.seen_wake_capsules.len() > 1024 {
+                    state.seen_wake_capsules.clear();
+                    state.seen_wake_capsules.insert(capsule.capsule_id);
+                }
+            }
+
+            let Ok(intro) = capsule.open_intro(&core.identity) else {
+                trace!("listener ignored undecryptable or unauthenticated WakeCapsule");
+                continue;
+            };
+            {
+                let Ok(mut state) = shared.lock() else {
+                    continue;
+                };
+                if !state.seen_wake_sessions.insert(intro.session_id) {
+                    continue;
+                }
+                if state.seen_wake_sessions.len() > 1024 {
+                    state.seen_wake_sessions.clear();
+                    state.seen_wake_sessions.insert(intro.session_id);
+                }
+            }
+
+            let core = Arc::clone(core);
+            let accept_tx = accept_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(stream) = complete_reverse_wake_handshake(&core, intro).await {
+                    let _ = accept_tx.send(stream).await;
+                }
+            });
+        }
+    }
+}
+
+async fn complete_reverse_wake_handshake(
+    core: &Arc<EndpointCore>,
+    intro: IntroDescriptor,
+) -> Result<BlindStream, TransportError> {
+    let tx_paths = core.resolve_remote_paths(&intro.return_paths)?;
+    let excluded: HashSet<RelayId> = intro.return_paths.iter().map(|p| p.relay_id).collect();
+    let rx_paths = core
+        .open_disjoint_rx_paths(core.config.paths_per_direction, &excluded)
+        .await?;
+
+    let accept_ctrl = wire::SessionFrame::Control(ControlFrame::IntroAccept {
+        session_id: intro.session_id,
+        responder_peer_id: core.identity.peer_id(),
+        return_paths: rx_paths.iter().map(|p| p.spec).collect(),
+        accepted_profile: intro.traffic_profile,
+    });
+    let accept_bytes = accept_ctrl.encode_bounded()?;
+
+    let mut rev_hs = NoiseHandshake::new_ik_initiator(
+        &core.identity,
+        &intro.initiator_peer_id,
+        WAKE_REVERSE_HANDSHAKE_PROLOGUE,
+    )?;
+    let rev_m1_raw = rev_hs.write_message(&accept_bytes)?;
+    let rev_m1_frame = FixedWireFrame::pack_handshake(&rev_m1_raw, &mut OsRng)?;
+
+    let (m2_tx, mut m2_rx) = oneshot::channel::<FixedWireFrame>();
+    let pending = Arc::new(Mutex::new(PendingDialHandshake { m2_tx: Some(m2_tx) }));
+    {
+        let mut d = core
+            .demux
+            .lock()
+            .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
+        for p in &rx_paths {
+            d.pending_dials.insert(p.spec.token, Arc::clone(&pending));
+        }
+    }
+
+    let deadline = Instant::now() + core.config.dial_timeout;
+    let mut rev_m2_opt = None;
+
+    while Instant::now() < deadline {
+        for tx in &tx_paths {
+            if let Ok(enc) = (RelayMessage::ForwardCell {
+                token: tx.spec.token,
+                frame: rev_m1_frame.clone(),
+            })
+            .encode()
+            {
+                let _ = core
+                    .gateway_pool
+                    .send_anonymous(&tx.relay_addr, enc, 0)
+                    .await;
+            }
+        }
+
+        match tokio::time::timeout(core.config.control_retry_interval, &mut m2_rx).await {
+            Ok(Ok(frame)) => {
+                rev_m2_opt = Some(frame);
+                break;
+            }
+            Ok(Err(_)) => break,
+            Err(_) => continue,
+        }
+    }
+
+    if let Ok(mut d) = core.demux.lock() {
+        for p in &rx_paths {
+            d.pending_dials.remove(&p.spec.token);
+        }
+    }
+
+    let Some(rev_m2_frame) = rev_m2_opt else {
+        core.close_rx_paths(&rx_paths).await;
+        return Err(TransportError::Timeout(
+            "timed out completing reverse WakeCapsule handshake",
+        ));
+    };
+
+    let rev_m2_raw = rev_m2_frame.unpack_handshake()?;
+    let _ = rev_hs.read_message(rev_m2_raw)?;
+    rev_hs.verify_remote_peer(&intro.initiator_peer_id)?;
+    let noise = rev_hs.into_transport()?;
+
+    let (session_tx, inbound_rx) = core.register_session_tokens(&rx_paths);
+    let path_opener = core.make_path_opener_callback(session_tx);
+
+    Ok(spawn_session(SessionSpawnParams {
+        local_peer_id: core.identity.peer_id(),
+        remote_peer_id: intro.initiator_peer_id,
+        session_id: intro.session_id,
+        topology: core.topology.clone(),
+        noise,
+        tx_paths,
+        rx_paths,
+        profile: intro.traffic_profile,
+        config: core.config.clone(),
+        gateway_pool: Arc::clone(&core.gateway_pool),
+        inbound_rx,
+        endpoint_shutdown: core.shutdown_rx.clone(),
+        on_close_tokens: core.make_token_cleanup_callback(),
+        path_opener,
+        responder_m2_resend: None,
+        send_initial_ack: true,
+    }))
+}
