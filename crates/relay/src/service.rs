@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_crypto::{
-    derive_pow_challenge, pow_digest, verify_pow, BlindedPeerId, PowSolution, RelayId,
+    derive_pow_challenge, pow_digest, verify_pow, BlindedPeerId, EpochSeed, PowSolution, RelayId,
     RendezvousToken,
 };
 use mixnet_adapter::{
@@ -417,7 +417,8 @@ impl BlindRelay {
 
         let required_bits = self.current_channel_difficulty();
         let binding = open_channel_pow_binding(&token, &close_commit, ttl_secs);
-        if let Err(reason) = self.verify_and_record_pow(&binding, required_bits, &pow) {
+        let seeds = self.open_channel_pow_seeds();
+        if let Err(reason) = self.verify_and_record_pow(&binding, required_bits, &pow, &seeds) {
             self.send_ack(
                 ack_surb,
                 RelayMessage::OpenChannelAck {
@@ -614,7 +615,7 @@ impl BlindRelay {
         let ack_surb = surbs.pop_front();
         let required_bits = self.current_channel_difficulty();
 
-        if epoch_id != self.config.epoch_id {
+        let Some(epoch_seed) = self.accepted_epoch_seed(epoch_id) else {
             self.send_ack(
                 ack_surb,
                 RelayMessage::OpenIntroAck {
@@ -627,10 +628,12 @@ impl BlindRelay {
             )
             .await;
             return;
-        }
+        };
 
         let binding = open_intro_pow_binding(&blinded_peer_id, epoch_id, ttl_secs);
-        if let Err(reason) = self.verify_and_record_pow(&binding, required_bits, &pow) {
+        if let Err(reason) =
+            self.verify_and_record_pow(&binding, required_bits, &pow, &[epoch_seed])
+        {
             self.send_ack(
                 ack_surb,
                 RelayMessage::OpenIntroAck {
@@ -726,7 +729,10 @@ impl BlindRelay {
         ack_surb: Option<ReplySurb>,
     ) {
         let now = Instant::now();
-        if epoch_id != self.config.epoch_id {
+        if self
+            .accepted_seed_for_epoch(epoch_id, self.unix_now_secs())
+            .is_none()
+        {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DeliverIntroAck {
@@ -813,7 +819,7 @@ impl BlindRelay {
         let capsule_id = capsule.capsule_id;
         let required_bits = self.current_wake_difficulty();
 
-        if capsule.epoch_id != self.config.epoch_id {
+        let Some(epoch_seed) = self.accepted_epoch_seed(capsule.epoch_id) else {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DepositWakeAck {
@@ -825,10 +831,12 @@ impl BlindRelay {
             )
             .await;
             return;
-        }
+        };
 
         let binding = deposit_wake_pow_binding(&capsule);
-        if let Err(reason) = self.verify_and_record_pow(&binding, required_bits, &pow) {
+        if let Err(reason) =
+            self.verify_and_record_pow(&binding, required_bits, &pow, &[epoch_seed])
+        {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DepositWakeAck {
@@ -881,7 +889,10 @@ impl BlindRelay {
         reply_surb: Option<ReplySurb>,
     ) {
         let now = Instant::now();
-        if epoch_id != self.config.epoch_id {
+        if self
+            .accepted_seed_for_epoch(epoch_id, self.unix_now_secs())
+            .is_none()
+        {
             return;
         }
 
@@ -919,13 +930,54 @@ impl BlindRelay {
         .await;
     }
 
+    fn unix_now_secs(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(self.config.initial_time_secs)
+    }
+
+    /// Return the PoW seed for `epoch_id` when that epoch is currently accepted.
+    ///
+    /// The primary epoch is always accepted. A configured grace epoch is accepted
+    /// only while it has not expired (`expires_at_unix_secs` is `None` or
+    /// `now_secs < expires_at`).
+    pub fn accepted_seed_for_epoch(&self, epoch_id: u64, now_secs: u64) -> Option<&[u8; 32]> {
+        if epoch_id == self.config.epoch_id {
+            return Some(self.config.epoch_seed.as_bytes());
+        }
+        self.config
+            .active_grace_epoch(now_secs)
+            .filter(|grace| grace.epoch_id == epoch_id)
+            .map(|grace| grace.epoch_seed.as_bytes())
+    }
+
+    fn accepted_epoch_seed(&self, epoch_id: u64) -> Option<EpochSeed> {
+        self.accepted_seed_for_epoch(epoch_id, self.unix_now_secs())
+            .copied()
+            .map(EpochSeed::from_bytes)
+    }
+
+    fn open_channel_pow_seeds(&self) -> Vec<EpochSeed> {
+        let mut seeds = vec![self.config.epoch_seed];
+        if let Some(grace) = self.config.active_grace_epoch(self.unix_now_secs()) {
+            seeds.push(grace.epoch_seed);
+        }
+        seeds
+    }
+
     /// Verify adaptive PoW against the current bucket (with a 1-bucket grace window)
     /// and enforce replay rejection of previously accepted PoW digests.
+    ///
+    /// `seeds` is tried in order. `OpenChannel` supplies the primary seed first and,
+    /// during an active grace window, the grace seed second. Intro and wake requests
+    /// supply only the seed that matches the request `epoch_id`.
     fn verify_and_record_pow(
         &mut self,
         binding: &[u8],
         required_bits: u8,
         pow: &PowSolution,
+        seeds: &[EpochSeed],
     ) -> Result<(), RelayRejectReason> {
         let current_bucket = self.current_time_bucket();
         let prev_bucket = current_bucket.saturating_sub(1);
@@ -938,25 +990,26 @@ impl BlindRelay {
             &[current_bucket, prev_bucket, next_bucket]
         };
 
-        for &bucket in buckets {
-            let challenge =
-                derive_pow_challenge(&self.config.relay_id, &self.config.epoch_seed, bucket);
-            if verify_pow(&challenge, binding, required_bits, pow).is_ok() {
-                let digest = pow_digest(&challenge, binding, pow.nonce);
-                let already_used = self
-                    .pow_replay_cache
-                    .values()
-                    .any(|set| set.contains(&digest));
-                if already_used {
-                    self.stats.pow_rejected_replay += 1;
-                    return Err(RelayRejectReason::InsufficientPow);
+        for seed in seeds {
+            for &bucket in buckets {
+                let challenge = derive_pow_challenge(&self.config.relay_id, seed, bucket);
+                if verify_pow(&challenge, binding, required_bits, pow).is_ok() {
+                    let digest = pow_digest(&challenge, binding, pow.nonce);
+                    let already_used = self
+                        .pow_replay_cache
+                        .values()
+                        .any(|set| set.contains(&digest));
+                    if already_used {
+                        self.stats.pow_rejected_replay += 1;
+                        return Err(RelayRejectReason::InsufficientPow);
+                    }
+                    let bucket_set = self.pow_replay_cache.entry(bucket).or_default();
+                    if bucket_set.len() >= MAX_POW_REPLAY_PER_BUCKET {
+                        return Err(RelayRejectReason::CapacityExhausted);
+                    }
+                    bucket_set.insert(digest);
+                    return Ok(());
                 }
-                let bucket_set = self.pow_replay_cache.entry(bucket).or_default();
-                if bucket_set.len() >= MAX_POW_REPLAY_PER_BUCKET {
-                    return Err(RelayRejectReason::CapacityExhausted);
-                }
-                bucket_set.insert(digest);
-                return Ok(());
             }
         }
 
@@ -986,5 +1039,13 @@ impl BlindRelay {
         self.stats.wake_store = self.wake_store.stats();
         self.stats.current_channel_difficulty = self.current_channel_difficulty();
         self.stats.current_wake_difficulty = self.current_wake_difficulty();
+    }
+
+    /// Force the configured grace epoch to expire immediately (unit tests only).
+    #[cfg(test)]
+    pub(crate) fn expire_grace_epoch_for_test(&mut self) {
+        if let Some(grace) = self.config.grace_epoch.as_mut() {
+            grace.expires_at_unix_secs = Some(0);
+        }
     }
 }

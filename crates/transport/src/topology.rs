@@ -7,6 +7,16 @@ use rand::Rng;
 
 use crate::error::TransportError;
 
+/// Default PoW bucket duration for unsigned / deterministic topologies.
+///
+/// Clients and relays that load an unsigned snapshot must share this value
+/// (or the same explicit override) so stateless PoW challenges stay aligned.
+pub const DEFAULT_UNSIGNED_POW_BUCKET_SECS: u64 = 60;
+/// Default PoW difficulty hint for unsigned / deterministic topologies.
+pub const DEFAULT_UNSIGNED_POW_BITS: u8 = 8;
+/// Default logical initial timestamp for unsigned / deterministic topologies.
+pub const DEFAULT_UNSIGNED_INITIAL_TIME_SECS: u64 = 0;
+
 /// Public descriptor of an active blind relay in an [`EpochTopology`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayDescriptor {
@@ -59,6 +69,44 @@ impl EpochTopology {
             initial_time_secs: 0,
             default_pow_bits: 8,
         })
+    }
+
+    /// Construct an [`EpochTopology`] from an unsigned snapshot.
+    ///
+    /// This path performs the same structural checks as [`Self::new`] and then
+    /// applies the supplied PoW parameters. It does **not** verify M-of-N
+    /// [`crate::SignedTopologyManifest`] signatures. Callers that require
+    /// authority authentication must continue to use the signed-manifest
+    /// verification APIs.
+    pub fn from_unsigned(
+        epoch_id: u64,
+        epoch_seed: EpochSeed,
+        relays: Vec<RelayDescriptor>,
+        pow_bucket_secs: u64,
+        initial_time_secs: u64,
+        default_pow_bits: u8,
+    ) -> Result<Self, TransportError> {
+        Ok(Self::new(epoch_id, epoch_seed, relays)?.with_pow_params(
+            initial_time_secs,
+            pow_bucket_secs,
+            default_pow_bits,
+        ))
+    }
+
+    /// Construct an unsigned topology using the shared default PoW parameters.
+    pub fn from_unsigned_with_defaults(
+        epoch_id: u64,
+        epoch_seed: EpochSeed,
+        relays: Vec<RelayDescriptor>,
+    ) -> Result<Self, TransportError> {
+        Self::from_unsigned(
+            epoch_id,
+            epoch_seed,
+            relays,
+            DEFAULT_UNSIGNED_POW_BUCKET_SECS,
+            DEFAULT_UNSIGNED_INITIAL_TIME_SECS,
+            DEFAULT_UNSIGNED_POW_BITS,
+        )
     }
 
     /// Configure PoW challenge bucketing and baseline difficulty hint matching the epoch relays.
@@ -231,6 +279,30 @@ mod tests {
             })
             .collect();
         EpochTopology::new(7, EpochSeed::from_bytes([0x42u8; 32]), relays).expect("topology")
+    }
+
+    #[test]
+    fn from_unsigned_applies_explicit_pow_params_and_defaults() {
+        let relays = vec![RelayDescriptor {
+            relay_id: RelayId::from_bytes([0x11; 32]),
+            address: MixnetAddress::new("nym-unsigned.example"),
+        }];
+        let seed = EpochSeed::from_bytes([0x42; 32]);
+        let explicit = EpochTopology::from_unsigned(9, seed, relays.clone(), 90, 1_700_000_000, 12)
+            .expect("unsigned");
+        assert_eq!(explicit.epoch_id(), 9);
+        assert_eq!(explicit.pow_bucket_secs(), 90);
+        assert_eq!(explicit.initial_time_secs(), 1_700_000_000);
+        assert_eq!(explicit.default_pow_bits(), 12);
+
+        let defaults =
+            EpochTopology::from_unsigned_with_defaults(9, seed, relays).expect("defaults");
+        assert_eq!(defaults.pow_bucket_secs(), DEFAULT_UNSIGNED_POW_BUCKET_SECS);
+        assert_eq!(
+            defaults.initial_time_secs(),
+            DEFAULT_UNSIGNED_INITIAL_TIME_SECS
+        );
+        assert_eq!(defaults.default_pow_bits(), DEFAULT_UNSIGNED_POW_BITS);
     }
 
     #[test]

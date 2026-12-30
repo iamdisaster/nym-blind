@@ -106,6 +106,8 @@ struct DepositWakeAckInfo {
 struct EndpointCore {
     identity: IdentityKeypair,
     topology: EpochTopology,
+    grace_topology: Option<EpochTopology>,
+    grace_expires_at_unix_secs: Option<u64>,
     config: TransportConfig,
     gateway_pool: Arc<GatewayPool>,
     demux: Mutex<DemuxTables>,
@@ -121,17 +123,43 @@ impl EndpointCore {
             .unwrap_or_else(|_| self.topology.initial_time_secs())
     }
 
-    fn current_time_bucket(&self) -> u64 {
-        let bucket_secs = self.topology.pow_bucket_secs().max(1);
-        self.current_logical_secs() / bucket_secs
+    fn current_time_bucket_for(&self, topology: &EpochTopology) -> u64 {
+        let bucket_secs = topology.pow_bucket_secs().max(1);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_else(|_| topology.initial_time_secs());
+        now / bucket_secs
     }
 
-    fn pow_bits_for(&self, relay_id: &RelayId) -> u8 {
+    fn pow_bits_for(&self, relay_id: &RelayId, topology: &EpochTopology) -> u8 {
         self.demux
             .lock()
             .ok()
             .and_then(|d| d.relay_difficulty_hints.get(relay_id).copied())
-            .unwrap_or_else(|| self.topology.default_pow_bits())
+            .unwrap_or_else(|| topology.default_pow_bits())
+    }
+
+    /// Return the grace topology only while the optional expiry has not passed.
+    fn active_grace_topology(&self) -> Option<&EpochTopology> {
+        let grace = self.grace_topology.as_ref()?;
+        if grace.epoch_id() == self.topology.epoch_id() {
+            return None;
+        }
+        if let Some(expires) = self.grace_expires_at_unix_secs {
+            if self.current_logical_secs() >= expires {
+                return None;
+            }
+        }
+        Some(grace)
+    }
+
+    fn topology_for_epoch(&self, epoch_id: u64) -> Option<&EpochTopology> {
+        if epoch_id == self.topology.epoch_id() {
+            return Some(&self.topology);
+        }
+        self.active_grace_topology()
+            .filter(|grace| grace.epoch_id() == epoch_id)
     }
 
     fn update_pow_hint(&self, relay_id: RelayId, bits: u8) {
@@ -143,8 +171,10 @@ impl EndpointCore {
     /// Open a blind `(RendezvousToken -> SURB queue)` receive channel on `relay`,
     /// automatically adapting to PoW difficulty escalation and retrying on packet loss
     /// (rotating gateway pool slots across retries).
+    #[allow(clippy::too_many_arguments)]
     async fn open_blind_rx_channel_with_limit(
         self: &Arc<Self>,
+        topology: &EpochTopology,
         relay: &RelayDescriptor,
         path_id: u16,
         generation: u32,
@@ -152,7 +182,7 @@ impl EndpointCore {
         initial_surbs: u16,
         max_attempts: usize,
     ) -> Result<OpenedRxPath, TransportError> {
-        let mut difficulty = self.pow_bits_for(&relay.relay_id);
+        let mut difficulty = self.pow_bits_for(&relay.relay_id, topology);
         let mut last_err = TransportError::Timeout("OpenChannel");
         let pool_size = self.gateway_pool.pool_size().await.max(1);
         // Relay slots accept up to 256 SURBs. Cap the OpenChannel stock at 128 so a
@@ -173,9 +203,8 @@ impl EndpointCore {
             OsRng.fill_bytes(&mut close_secret);
             let close_commit = close_channel_commit(&close_secret);
 
-            let bucket = self.current_time_bucket();
-            let challenge =
-                derive_pow_challenge(&relay.relay_id, &self.topology.epoch_seed(), bucket);
+            let bucket = self.current_time_bucket_for(topology);
+            let challenge = derive_pow_challenge(&relay.relay_id, &topology.epoch_seed(), bucket);
             let binding =
                 open_channel_pow_binding(&token, &close_commit, self.config.channel_ttl_secs);
             let pow = solve_pow(
@@ -293,17 +322,15 @@ impl EndpointCore {
     /// back to alternate disjoint relay candidates if any selected relay is slow or unreachable.
     async fn open_disjoint_rx_paths(
         self: &Arc<Self>,
+        topology: &EpochTopology,
         count: usize,
         excluded_relays: &HashSet<RelayId>,
     ) -> Result<Vec<OpenedRxPath>, TransportError> {
         let mut all_candidates: Vec<RelayDescriptor> = {
             let mut rng = OsRng;
-            let primary = self
-                .topology
-                .select_disjoint_relays(count, excluded_relays, &mut rng)?;
+            let primary = topology.select_disjoint_relays(count, excluded_relays, &mut rng)?;
             let primary_ids: HashSet<RelayId> = primary.iter().map(|r| r.relay_id).collect();
-            let mut extras: Vec<RelayDescriptor> = self
-                .topology
+            let mut extras: Vec<RelayDescriptor> = topology
                 .relays()
                 .iter()
                 .filter(|r| {
@@ -327,16 +354,19 @@ impl EndpointCore {
         };
 
         let primary_batch: Vec<RelayDescriptor> = all_candidates.drain(..count).collect();
+        let topology_owned = topology.clone();
 
         // Open initial disjoint Rx paths concurrently so live Nym channel setup takes ~1 RTT.
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, relay) in primary_batch.into_iter().enumerate() {
             let core = Arc::clone(self);
+            let topology = topology_owned.clone();
             let path_id = (idx as u16) + 1;
             let gw_idx = idx % pool_size;
             join_set.spawn(async move {
                 let res = core
                     .open_blind_rx_channel_with_limit(
+                        &topology,
                         &relay,
                         path_id,
                         1,
@@ -380,6 +410,7 @@ impl EndpointCore {
                 for spare in spare_iter.by_ref() {
                     match self
                         .open_blind_rx_channel_with_limit(
+                            topology,
                             &spare,
                             path_id,
                             1,
@@ -422,13 +453,14 @@ impl EndpointCore {
     /// Register a blinded `OpenIntro` slot on a deterministic HRW rendezvous relay.
     async fn open_intro_slot(
         self: &Arc<Self>,
+        topology: &EpochTopology,
         relay: &RelayDescriptor,
         blinded_kp: &BlindedKeypair,
         gateway_idx: usize,
     ) -> Result<(), TransportError> {
         let blinded_id = blinded_kp.blinded_peer_id();
-        let epoch_id = self.topology.epoch_id();
-        let mut difficulty = self.pow_bits_for(&relay.relay_id);
+        let epoch_id = topology.epoch_id();
+        let mut difficulty = self.pow_bits_for(&relay.relay_id, topology);
         let mut last_err = TransportError::Timeout("OpenIntro");
 
         for attempt in 0..self.config.control_max_attempts {
@@ -437,9 +469,8 @@ impl EndpointCore {
                 .channel_ttl_secs
                 .saturating_sub(attempt as u32)
                 .max(30);
-            let bucket = self.current_time_bucket();
-            let challenge =
-                derive_pow_challenge(&relay.relay_id, &self.topology.epoch_seed(), bucket);
+            let bucket = self.current_time_bucket_for(topology);
+            let challenge = derive_pow_challenge(&relay.relay_id, &topology.epoch_seed(), bucket);
             let binding = open_intro_pow_binding(&blinded_id, epoch_id, ttl_secs);
             let pow = solve_pow(
                 &challenge,
@@ -512,10 +543,11 @@ impl EndpointCore {
     /// Deposit an encrypted `WakeCapsule` onto a deterministic HRW rendezvous relay with adaptive PoW.
     async fn deposit_wake_capsule_at(
         self: &Arc<Self>,
+        topology: &EpochTopology,
         relay: &RelayDescriptor,
         capsule: &WakeCapsule,
     ) -> Result<(), TransportError> {
-        let mut difficulty = self.pow_bits_for(&relay.relay_id);
+        let mut difficulty = self.pow_bits_for(&relay.relay_id, topology);
         let mut last_err = TransportError::Timeout("DepositWakeCapsule");
         let binding = deposit_wake_pow_binding(capsule);
 
@@ -536,9 +568,8 @@ impl EndpointCore {
                 deposit_wake_pow_binding(&attempt_capsule)
             };
 
-            let bucket = self.current_time_bucket();
-            let challenge =
-                derive_pow_challenge(&relay.relay_id, &self.topology.epoch_seed(), bucket);
+            let bucket = self.current_time_bucket_for(topology);
+            let challenge = derive_pow_challenge(&relay.relay_id, &topology.epoch_seed(), bucket);
             let pow = solve_pow(
                 &challenge,
                 &attempt_binding,
@@ -604,11 +635,12 @@ impl EndpointCore {
     /// Poll a single HRW rendezvous relay for queued `WakeCapsule`s using our `BlindedKeypair`.
     async fn poll_wake_capsules_at(
         self: &Arc<Self>,
+        topology: &EpochTopology,
         relay: &RelayDescriptor,
         blinded_kp: &BlindedKeypair,
     ) -> Result<Vec<WakeCapsule>, TransportError> {
         let blinded_target = blinded_kp.blinded_peer_id();
-        let epoch_id = self.topology.epoch_id();
+        let epoch_id = topology.epoch_id();
         let timestamp_secs = self.current_logical_secs();
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
@@ -683,14 +715,15 @@ impl EndpointCore {
     fn make_path_opener_callback(
         self: &Arc<Self>,
         session_tx: mpsc::Sender<SessionInbound>,
+        topology: EpochTopology,
     ) -> PathOpenerFn {
         let core = Arc::clone(self);
         Arc::new(move |req: PathOpenRequest| {
             let core = Arc::clone(&core);
             let session_tx = session_tx.clone();
+            let topology = topology.clone();
             tokio::spawn(async move {
-                let mut candidates: Vec<RelayDescriptor> = core
-                    .topology
+                let mut candidates: Vec<RelayDescriptor> = topology
                     .relays()
                     .iter()
                     .filter(|r| !req.excluded_relays.contains(&r.relay_id))
@@ -724,6 +757,7 @@ impl EndpointCore {
                 for candidate in candidates {
                     match core
                         .open_blind_rx_channel_with_limit(
+                            &topology,
                             &candidate,
                             req.new_path_id,
                             req.generation,
@@ -767,12 +801,12 @@ impl EndpointCore {
 
     fn resolve_remote_paths(
         &self,
+        topology: &EpochTopology,
         specs: &[RelayPathSpec],
     ) -> Result<Vec<RemoteTxPath>, TransportError> {
         let mut out = Vec::with_capacity(specs.len());
         for spec in specs {
-            let addr = self
-                .topology
+            let addr = topology
                 .address_of(&spec.relay_id)
                 .ok_or(TransportError::UnknownRelay(spec.relay_id))?
                 .clone();
@@ -825,12 +859,36 @@ impl BlindEndpoint {
         backend: Arc<dyn MixnetBackend>,
         config: TransportConfig,
     ) -> Result<Self, TransportError> {
+        Self::new_with_grace(identity, topology, None, None, backend, config).await
+    }
+
+    /// Initialize a `BlindEndpoint` that also accepts an optional grace epoch topology.
+    ///
+    /// When `grace_topology` is `None`, behavior is identical to [`Self::new`].
+    /// The grace epoch id must differ from the primary topology epoch id.
+    pub async fn new_with_grace(
+        identity: IdentityKeypair,
+        topology: EpochTopology,
+        grace_topology: Option<EpochTopology>,
+        grace_expires_at_unix_secs: Option<u64>,
+        backend: Arc<dyn MixnetBackend>,
+        config: TransportConfig,
+    ) -> Result<Self, TransportError> {
+        if let Some(grace) = grace_topology.as_ref() {
+            if grace.epoch_id() == topology.epoch_id() {
+                return Err(TransportError::InvalidTopology(
+                    "grace epoch_id must differ from the primary epoch_id",
+                ));
+            }
+        }
         let gateway_pool = Arc::new(GatewayPool::new(backend, config.gateway_pool).await?);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let core = Arc::new(EndpointCore {
             identity,
             topology,
+            grace_topology,
+            grace_expires_at_unix_secs,
             config,
             gateway_pool,
             demux: Mutex::new(DemuxTables::new()),
@@ -871,6 +929,25 @@ impl BlindEndpoint {
             .topology
             .rendezvous_nodes_for_blinded(&blinded_id, self.core.config.rendezvous_k);
 
+        let mut listen_epochs = vec![ListenEpoch {
+            topology: self.core.topology.clone(),
+            rendezvous: rendezvous.clone(),
+        }];
+        if let Some(grace) = self.core.active_grace_topology() {
+            let grace_blinded = self
+                .core
+                .identity
+                .derive_blinded(grace.epoch_id(), &grace.epoch_seed())?;
+            let grace_rendezvous = grace.rendezvous_nodes_for_blinded(
+                &grace_blinded.blinded_peer_id(),
+                self.core.config.rendezvous_k,
+            );
+            listen_epochs.push(ListenEpoch {
+                topology: grace.clone(),
+                rendezvous: grace_rendezvous,
+            });
+        }
+
         let (intro_tx, intro_rx) = mpsc::channel(self.core.config.accept_queue_capacity * 2);
         {
             let mut d = self
@@ -882,15 +959,23 @@ impl BlindEndpoint {
         }
 
         let pool_size = self.core.gateway_pool.pool_size().await.max(1);
-        let epoch_id = self.core.topology.epoch_id();
-        let epoch_seed = self.core.topology.epoch_seed();
         let mut join_set = tokio::task::JoinSet::new();
-        for (idx, relay) in rendezvous.iter().cloned().enumerate() {
-            let core = Arc::clone(&self.core);
-            join_set.spawn(async move {
-                let bkp = core.identity.derive_blinded(epoch_id, &epoch_seed)?;
-                core.open_intro_slot(&relay, &bkp, idx % pool_size).await
-            });
+        let mut slot_idx = 0usize;
+        for listen_epoch in &listen_epochs {
+            let epoch_id = listen_epoch.topology.epoch_id();
+            let epoch_seed = listen_epoch.topology.epoch_seed();
+            let topology = listen_epoch.topology.clone();
+            for relay in listen_epoch.rendezvous.iter() {
+                let core = Arc::clone(&self.core);
+                let topology = topology.clone();
+                let relay = relay.clone();
+                let gw = slot_idx % pool_size;
+                slot_idx = slot_idx.saturating_add(1);
+                join_set.spawn(async move {
+                    let bkp = core.identity.derive_blinded(epoch_id, &epoch_seed)?;
+                    core.open_intro_slot(&topology, &relay, &bkp, gw).await
+                });
+            }
         }
 
         let mut opened_count = 0usize;
@@ -909,7 +994,7 @@ impl BlindEndpoint {
         let listener_task = spawn_listener_accept_loop(
             Arc::clone(&self.core),
             blinded_kp,
-            rendezvous.clone(),
+            listen_epochs,
             intro_rx,
             accept_tx,
             self.core.shutdown_rx.clone(),
@@ -941,10 +1026,94 @@ impl BlindEndpoint {
     ) -> Result<BlindStream, TransportError> {
         traffic_profile.validate()?;
 
+        let primary = self.core.topology.clone();
+        let grace = self.core.active_grace_topology().cloned();
+
+        // Single-epoch mode (no active grace topology) keeps the original live-then-wake path.
+        let Some(grace) = grace else {
+            return self
+                .dial_on_topology(remote_peer, traffic_profile, alpn, primary, true)
+                .await;
+        };
+
+        match self
+            .dial_on_topology(
+                remote_peer,
+                traffic_profile,
+                alpn.clone(),
+                primary.clone(),
+                false,
+            )
+            .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(err) => {
+                let retry_grace = matches!(
+                    err,
+                    TransportError::PeerOffline | TransportError::Timeout(_)
+                );
+                if !retry_grace {
+                    return Err(err);
+                }
+                match self
+                    .dial_on_topology(
+                        remote_peer,
+                        traffic_profile,
+                        alpn.clone(),
+                        grace.clone(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(stream) => Ok(stream),
+                    Err(grace_live_err) => {
+                        if !self.core.config.enable_wake_capsule_fallback {
+                            return Err(grace_live_err);
+                        }
+                        match self
+                            .dial_on_topology(
+                                remote_peer,
+                                traffic_profile,
+                                alpn.clone(),
+                                primary,
+                                true,
+                            )
+                            .await
+                        {
+                            Ok(stream) => Ok(stream),
+                            Err(_) => {
+                                self.dial_on_topology(
+                                    remote_peer,
+                                    traffic_profile,
+                                    alpn,
+                                    grace,
+                                    true,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dial_on_topology(
+        &self,
+        remote_peer: PeerId,
+        traffic_profile: TrafficProfile,
+        alpn: Vec<u8>,
+        topology: EpochTopology,
+        allow_wake: bool,
+    ) -> Result<BlindStream, TransportError> {
         // 1. Open our own blind Rx paths (`paths_per_direction` distinct relays).
         let rx_paths = self
             .core
-            .open_disjoint_rx_paths(self.core.config.paths_per_direction, &HashSet::new())
+            .open_disjoint_rx_paths(
+                &topology,
+                self.core.config.paths_per_direction,
+                &HashSet::new(),
+            )
             .await?;
 
         let mut session_id = [0u8; 16];
@@ -954,7 +1123,7 @@ impl BlindEndpoint {
             version: WIRE_PROTOCOL_VERSION,
             initiator_peer_id: self.core.identity.peer_id(),
             session_id,
-            epoch_id: self.core.topology.epoch_id(),
+            epoch_id: topology.epoch_id(),
             return_paths: rx_paths.iter().map(|p| p.spec).collect(),
             traffic_profile,
             alpn,
@@ -986,14 +1155,12 @@ impl BlindEndpoint {
         }
 
         // 4. Deterministically locate remote_peer's k=3 HRW rendezvous nodes (ZERO DHT lookups!).
-        let (blinded_target, rendezvous_nodes) = self
-            .core
-            .topology
-            .rendezvous_nodes(&remote_peer, self.core.config.rendezvous_k)?;
+        let (blinded_target, rendezvous_nodes) =
+            topology.rendezvous_nodes(&remote_peer, self.core.config.rendezvous_k)?;
 
         let deliver_msg = RelayMessage::DeliverIntro {
             blinded_target,
-            epoch_id: self.core.topology.epoch_id(),
+            epoch_id: topology.epoch_id(),
             frame: m1_frame,
         }
         .encode()?;
@@ -1072,12 +1239,12 @@ impl BlindEndpoint {
         if let Some(m2_frame) = m2_frame_opt {
             self.clear_pending_dial_tokens(&rx_paths);
             return self
-                .finish_live_dial(hs, m2_frame, session_id, remote_peer, rx_paths)
+                .finish_live_dial(hs, m2_frame, session_id, remote_peer, rx_paths, &topology)
                 .await;
         }
 
         // 5B. Peer is offline (or live intro timed out) — check WakeCapsule fallback!
-        if !self.core.config.enable_wake_capsule_fallback {
+        if !allow_wake || !self.core.config.enable_wake_capsule_fallback {
             self.cleanup_pending_dial(&rx_paths).await;
             return if peer_offline {
                 Err(TransportError::PeerOffline)
@@ -1097,7 +1264,7 @@ impl BlindEndpoint {
         let capsule = WakeCapsule::seal_intro(
             &self.core.identity,
             &remote_peer,
-            self.core.topology.epoch_id(),
+            topology.epoch_id(),
             blinded_target,
             capsule_id,
             self.core.config.wake_capsule_ttl_secs,
@@ -1108,7 +1275,7 @@ impl BlindEndpoint {
         for relay in &rendezvous_nodes {
             if self
                 .core
-                .deposit_wake_capsule_at(relay, &capsule)
+                .deposit_wake_capsule_at(&topology, relay, &capsule)
                 .await
                 .is_ok()
             {
@@ -1176,15 +1343,28 @@ impl BlindEndpoint {
         // Peer may have answered EITHER via reverse wake Noise_IK (normal wake path) OR via
         // live Noise_IK m2 if peer came online right as WakeCapsule was being deposited!
         if let Ok(rev_stream) = self
-            .try_finish_wake_reverse_dial(&rev_m1_frame, session_id, remote_peer, &rx_paths)
+            .try_finish_wake_reverse_dial(
+                &rev_m1_frame,
+                session_id,
+                remote_peer,
+                &rx_paths,
+                &topology,
+            )
             .await
         {
             return Ok(rev_stream);
         }
 
         // Fallback check: try live m2 if peer happened to respond via live intro.
-        self.finish_live_dial(hs, rev_m1_frame, session_id, remote_peer, rx_paths)
-            .await
+        self.finish_live_dial(
+            hs,
+            rev_m1_frame,
+            session_id,
+            remote_peer,
+            rx_paths,
+            &topology,
+        )
+        .await
     }
 
     async fn finish_live_dial(
@@ -1194,6 +1374,7 @@ impl BlindEndpoint {
         session_id: [u8; 16],
         remote_peer: PeerId,
         rx_paths: Vec<OpenedRxPath>,
+        topology: &EpochTopology,
     ) -> Result<BlindStream, TransportError> {
         let m2_raw = m2_frame.unpack_handshake()?;
         let accept_bytes = hs.read_message(m2_raw)?;
@@ -1222,25 +1403,23 @@ impl BlindEndpoint {
 
         let tx_relay_ids: Vec<RelayId> = peer_rx_specs.iter().map(|p| p.relay_id).collect();
         let rx_relay_ids: Vec<RelayId> = rx_paths.iter().map(|p| p.spec.relay_id).collect();
-        if let Err(err) = self
-            .core
-            .topology
-            .verify_disjoint(&tx_relay_ids, &rx_relay_ids)
-        {
+        if let Err(err) = topology.verify_disjoint(&tx_relay_ids, &rx_relay_ids) {
             self.core.close_rx_paths(&rx_paths).await;
             return Err(err);
         }
 
-        let tx_paths = self.core.resolve_remote_paths(&peer_rx_specs)?;
+        let tx_paths = self.core.resolve_remote_paths(topology, &peer_rx_specs)?;
         let noise = hs.into_transport()?;
         let (session_tx, inbound_rx) = self.core.register_session_tokens(&rx_paths);
-        let path_opener = self.core.make_path_opener_callback(session_tx);
+        let path_opener = self
+            .core
+            .make_path_opener_callback(session_tx, topology.clone());
 
         Ok(spawn_session(SessionSpawnParams {
             local_peer_id: self.core.identity.peer_id(),
             remote_peer_id: remote_peer,
             session_id,
-            topology: self.core.topology.clone(),
+            topology: topology.clone(),
             noise,
             tx_paths,
             rx_paths,
@@ -1262,6 +1441,7 @@ impl BlindEndpoint {
         session_id: [u8; 16],
         remote_peer: PeerId,
         rx_paths: &[OpenedRxPath],
+        topology: &EpochTopology,
     ) -> Result<BlindStream, TransportError> {
         let rev_m1_raw = rev_m1_frame.unpack_handshake()?;
         let mut rev_hs =
@@ -1290,11 +1470,9 @@ impl BlindEndpoint {
 
         let tx_relay_ids: Vec<RelayId> = peer_rx_specs.iter().map(|p| p.relay_id).collect();
         let rx_relay_ids: Vec<RelayId> = rx_paths.iter().map(|p| p.spec.relay_id).collect();
-        self.core
-            .topology
-            .verify_disjoint(&tx_relay_ids, &rx_relay_ids)?;
+        topology.verify_disjoint(&tx_relay_ids, &rx_relay_ids)?;
 
-        let tx_paths = self.core.resolve_remote_paths(&peer_rx_specs)?;
+        let tx_paths = self.core.resolve_remote_paths(topology, &peer_rx_specs)?;
 
         // Send reverse Noise_IK m2 across ALL of woken peer's Rx paths!
         let rev_m2_raw = rev_hs.write_message(b"wake-ack")?;
@@ -1302,7 +1480,9 @@ impl BlindEndpoint {
         let noise = rev_hs.into_transport()?;
 
         let (session_tx, inbound_rx) = self.core.register_session_tokens(rx_paths);
-        let path_opener = self.core.make_path_opener_callback(session_tx);
+        let path_opener = self
+            .core
+            .make_path_opener_callback(session_tx, topology.clone());
 
         for tx in &tx_paths {
             if let Ok(enc) = (RelayMessage::ForwardCell {
@@ -1323,7 +1503,7 @@ impl BlindEndpoint {
             local_peer_id: self.core.identity.peer_id(),
             remote_peer_id: remote_peer,
             session_id,
-            topology: self.core.topology.clone(),
+            topology: topology.clone(),
             noise,
             tx_paths,
             rx_paths: rx_paths.to_vec(),
@@ -1591,6 +1771,12 @@ struct CachedIntroAccept {
     return_targets: Vec<(MixnetAddress, RendezvousToken)>,
 }
 
+#[derive(Clone)]
+struct ListenEpoch {
+    topology: EpochTopology,
+    rendezvous: Vec<RelayDescriptor>,
+}
+
 struct ListenerSharedState {
     seen_sessions: HashMap<[u8; 16], Option<CachedIntroAccept>>,
     seen_wake_capsules: HashSet<[u8; 16]>,
@@ -1610,7 +1796,7 @@ impl ListenerSharedState {
 fn spawn_listener_accept_loop(
     core: Arc<EndpointCore>,
     blinded_kp: BlindedKeypair,
-    rendezvous_relays: Vec<RelayDescriptor>,
+    listen_epochs: Vec<ListenEpoch>,
     mut intro_rx: mpsc::Receiver<(BlindedPeerId, u64, FixedWireFrame)>,
     accept_tx: mpsc::Sender<BlindStream>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1621,7 +1807,7 @@ fn spawn_listener_accept_loop(
     // `PollWakeResponse` calls NEVER block `intro_rx.recv()` on live incoming handshakes!
     let wake_core = Arc::clone(&core);
     let wake_shared = Arc::clone(&shared);
-    let wake_relays = rendezvous_relays.clone();
+    let wake_epochs = listen_epochs.clone();
     let wake_accept_tx = accept_tx.clone();
     let mut wake_shutdown_rx = shutdown_rx.clone();
     let wake_task = tokio::spawn(async move {
@@ -1646,7 +1832,7 @@ fn spawn_listener_accept_loop(
                     poll_and_spawn_wake_sessions(
                         &wake_core,
                         &blinded_kp,
-                        &wake_relays,
+                        &wake_epochs,
                         &wake_shared,
                         &wake_accept_tx,
                     )
@@ -1670,7 +1856,7 @@ fn spawn_listener_accept_loop(
                     let Some((_blinded_target, epoch_id, frame)) = incoming else {
                         break;
                     };
-                    if epoch_id != core.topology.epoch_id() {
+                    if core.topology_for_epoch(epoch_id).is_none() {
                         continue;
                     }
                     let Ok(m1_raw) = frame.unpack_handshake() else {
@@ -1744,8 +1930,20 @@ fn spawn_listener_accept_loop(
                     let hs_core = Arc::clone(&core);
                     let hs_shared = Arc::clone(&shared);
                     let hs_accept_tx = accept_tx.clone();
+                    let handshake_topology = match core.topology_for_epoch(epoch_id) {
+                        Some(topology) => topology.clone(),
+                        None => continue,
+                    };
+                    if intro.epoch_id != epoch_id {
+                        if let Ok(mut s) = shared.lock() {
+                            s.seen_sessions.remove(&intro.session_id);
+                        }
+                        continue;
+                    }
                     tokio::spawn(async move {
-                        let Ok(tx_paths) = hs_core.resolve_remote_paths(&intro.return_paths) else {
+                        let Ok(tx_paths) =
+                            hs_core.resolve_remote_paths(&handshake_topology, &intro.return_paths)
+                        else {
                             if let Ok(mut s) = hs_shared.lock() {
                                 s.seen_sessions.remove(&intro.session_id);
                             }
@@ -1755,7 +1953,11 @@ fn spawn_listener_accept_loop(
                         let excluded: HashSet<RelayId> =
                             intro.return_paths.iter().map(|p| p.relay_id).collect();
                         let rx_paths = match hs_core
-                            .open_disjoint_rx_paths(hs_core.config.paths_per_direction, &excluded)
+                            .open_disjoint_rx_paths(
+                                &handshake_topology,
+                                hs_core.config.paths_per_direction,
+                                &excluded,
+                            )
                             .await
                         {
                             Ok(paths) => paths,
@@ -1805,7 +2007,8 @@ fn spawn_listener_accept_loop(
                         };
 
                         let (session_tx, inbound_rx) = hs_core.register_session_tokens(&rx_paths);
-                        let path_opener = hs_core.make_path_opener_callback(session_tx);
+                        let path_opener =
+                            hs_core.make_path_opener_callback(session_tx, handshake_topology.clone());
 
                         let return_targets: Vec<(MixnetAddress, RendezvousToken)> = tx_paths
                             .iter()
@@ -1836,7 +2039,7 @@ fn spawn_listener_accept_loop(
                             local_peer_id: hs_core.identity.peer_id(),
                             remote_peer_id: intro.initiator_peer_id,
                             session_id: intro.session_id,
-                            topology: hs_core.topology.clone(),
+                            topology: handshake_topology,
                             noise,
                             tx_paths,
                             rx_paths,
@@ -1859,20 +2062,36 @@ fn spawn_listener_accept_loop(
                     if last_intro_restock.elapsed() >= Duration::from_secs(15) {
                         last_intro_restock = Instant::now();
                         let restock_core = Arc::clone(&core);
-                        let restock_relays = rendezvous_relays.clone();
+                        let restock_epochs = listen_epochs.clone();
                         tokio::spawn(async move {
-                            let epoch_id = restock_core.topology.epoch_id();
-                            let epoch_seed = restock_core.topology.epoch_seed();
                             let pool_size = restock_core.gateway_pool.pool_size().await.max(1);
                             let mut join_set = tokio::task::JoinSet::new();
-                            for (idx, relay) in restock_relays.into_iter().enumerate() {
-                                let c = Arc::clone(&restock_core);
-                                join_set.spawn(async move {
-                                    if let Ok(bkp) = c.identity.derive_blinded(epoch_id, &epoch_seed)
-                                    {
-                                        let _ = c.open_intro_slot(&relay, &bkp, idx % pool_size).await;
-                                    }
-                                });
+                            let mut slot_idx = 0usize;
+                            for listen_epoch in restock_epochs {
+                                // Drop an expired grace epoch before restocking its intro slots.
+                                if restock_core
+                                    .topology_for_epoch(listen_epoch.topology.epoch_id())
+                                    .is_none()
+                                {
+                                    continue;
+                                }
+                                let epoch_id = listen_epoch.topology.epoch_id();
+                                let epoch_seed = listen_epoch.topology.epoch_seed();
+                                for relay in listen_epoch.rendezvous {
+                                    let c = Arc::clone(&restock_core);
+                                    let topology = listen_epoch.topology.clone();
+                                    let gw = slot_idx % pool_size;
+                                    slot_idx = slot_idx.saturating_add(1);
+                                    join_set.spawn(async move {
+                                        if let Ok(bkp) =
+                                            c.identity.derive_blinded(epoch_id, &epoch_seed)
+                                        {
+                                            let _ = c
+                                                .open_intro_slot(&topology, &relay, &bkp, gw)
+                                                .await;
+                                        }
+                                    });
+                                }
                             }
                             while join_set.join_next().await.is_some() {}
                         });
@@ -1890,22 +2109,31 @@ fn spawn_listener_accept_loop(
 async fn poll_and_spawn_wake_sessions(
     core: &Arc<EndpointCore>,
     blinded_kp: &BlindedKeypair,
-    rendezvous_relays: &[RelayDescriptor],
+    listen_epochs: &[ListenEpoch],
     shared: &Arc<Mutex<ListenerSharedState>>,
     accept_tx: &mpsc::Sender<BlindStream>,
 ) {
-    let epoch_id = core.topology.epoch_id();
-    let epoch_seed = core.topology.epoch_seed();
     let _ = blinded_kp;
 
     let mut join_set = tokio::task::JoinSet::new();
-    for relay in rendezvous_relays {
-        let relay = relay.clone();
-        let c = Arc::clone(core);
-        join_set.spawn(async move {
-            let bkp = c.identity.derive_blinded(epoch_id, &epoch_seed).ok()?;
-            c.poll_wake_capsules_at(&relay, &bkp).await.ok()
-        });
+    for listen_epoch in listen_epochs {
+        if core
+            .topology_for_epoch(listen_epoch.topology.epoch_id())
+            .is_none()
+        {
+            continue;
+        }
+        let epoch_id = listen_epoch.topology.epoch_id();
+        let epoch_seed = listen_epoch.topology.epoch_seed();
+        for relay in &listen_epoch.rendezvous {
+            let relay = relay.clone();
+            let topology = listen_epoch.topology.clone();
+            let c = Arc::clone(core);
+            join_set.spawn(async move {
+                let bkp = c.identity.derive_blinded(epoch_id, &epoch_seed).ok()?;
+                c.poll_wake_capsules_at(&topology, &relay, &bkp).await.ok()
+            });
+        }
     }
 
     while let Some(joined) = join_set.join_next().await {
@@ -1959,10 +2187,16 @@ async fn complete_reverse_wake_handshake(
     core: &Arc<EndpointCore>,
     intro: IntroDescriptor,
 ) -> Result<BlindStream, TransportError> {
-    let tx_paths = core.resolve_remote_paths(&intro.return_paths)?;
+    let topology =
+        core.topology_for_epoch(intro.epoch_id)
+            .cloned()
+            .ok_or(TransportError::InvalidTopology(
+                "wake intro epoch_id is not the primary or active grace epoch",
+            ))?;
+    let tx_paths = core.resolve_remote_paths(&topology, &intro.return_paths)?;
     let excluded: HashSet<RelayId> = intro.return_paths.iter().map(|p| p.relay_id).collect();
     let rx_paths = core
-        .open_disjoint_rx_paths(core.config.paths_per_direction, &excluded)
+        .open_disjoint_rx_paths(&topology, core.config.paths_per_direction, &excluded)
         .await?;
 
     let accept_ctrl = wire::SessionFrame::Control(ControlFrame::IntroAccept {
@@ -2040,13 +2274,13 @@ async fn complete_reverse_wake_handshake(
     let noise = rev_hs.into_transport()?;
 
     let (session_tx, inbound_rx) = core.register_session_tokens(&rx_paths);
-    let path_opener = core.make_path_opener_callback(session_tx);
+    let path_opener = core.make_path_opener_callback(session_tx, topology.clone());
 
     Ok(spawn_session(SessionSpawnParams {
         local_peer_id: core.identity.peer_id(),
         remote_peer_id: intro.initiator_peer_id,
         session_id: intro.session_id,
-        topology: core.topology.clone(),
+        topology,
         noise,
         tx_paths,
         rx_paths,

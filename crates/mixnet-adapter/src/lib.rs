@@ -11,6 +11,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod error;
+pub mod loopback;
 pub mod nym;
 pub mod pool;
 mod relay_storage;
@@ -18,6 +19,7 @@ pub mod traits;
 pub mod types;
 
 pub use error::MixnetError;
+pub use loopback::LoopbackMixnet;
 pub use nym::{NymMixnetMode, NymSdkBackend, NymSdkBackendConfig};
 pub use pool::{GatewayPool, GatewayPoolConfig, GatewaySelectionStrategy};
 pub use relay_storage::check_or_prepare_gateway_persistence;

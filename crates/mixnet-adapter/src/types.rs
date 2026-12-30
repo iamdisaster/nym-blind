@@ -84,6 +84,10 @@ impl ReplySurb {
     pub(crate) fn nym_tag(&self) -> [u8; 16] {
         self.tag
     }
+
+    pub(crate) fn seq(&self) -> u32 {
+        self.seq
+    }
 }
 
 impl fmt::Debug for ReplySurb {

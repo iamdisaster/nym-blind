@@ -19,6 +19,10 @@ pub enum TransportError {
     #[error("invalid epoch topology: {0}")]
     InvalidTopology(&'static str),
 
+    /// Epoch topology JSON or field values failed validation.
+    #[error("invalid epoch topology: {0}")]
+    InvalidTopologyOwned(String),
+
     /// Off-chain M-of-N signed topology manifest failed validation or signature verification.
     #[error("invalid signed topology manifest: {0}")]
     InvalidManifest(String),

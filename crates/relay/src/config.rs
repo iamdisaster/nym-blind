@@ -2,6 +2,26 @@ use std::time::Duration;
 
 use core_crypto::{EpochSeed, PowPolicy, RelayId};
 
+/// Optional previous/next epoch accepted during a cutover grace window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraceEpoch {
+    /// Grace epoch identifier. Must differ from the relay's primary `epoch_id`.
+    pub epoch_id: u64,
+    /// Seed used to verify PoW and bind blinded identities for the grace epoch.
+    pub epoch_seed: EpochSeed,
+    /// Unix timestamp after which the grace epoch is rejected. `None` means no expiry.
+    pub expires_at_unix_secs: Option<u64>,
+}
+
+impl GraceEpoch {
+    /// Whether this grace epoch is still acceptable at `now_secs`.
+    pub fn is_active_at(&self, now_secs: u64) -> bool {
+        self.expires_at_unix_secs
+            .map(|expires| now_secs < expires)
+            .unwrap_or(true)
+    }
+}
+
 /// Runtime configuration for a RAM-only [`crate::BlindRelay`].
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -11,6 +31,8 @@ pub struct RelayConfig {
     pub epoch_id: u64,
     /// Active epoch seed used for stateless PoW challenge derivation.
     pub epoch_seed: EpochSeed,
+    /// Optional second epoch accepted during a transition window.
+    pub grace_epoch: Option<GraceEpoch>,
     /// Logical baseline timestamp (seconds) corresponding to relay startup.
     /// Combined with `tokio::time::Instant` elapsed duration for time-bucketing.
     pub initial_time_secs: u64,
@@ -47,6 +69,7 @@ impl RelayConfig {
             relay_id,
             epoch_id,
             epoch_seed,
+            grace_epoch: None,
             initial_time_secs: 0,
             pow_bucket_secs: 60,
             channel_pow_policy: PowPolicy {
@@ -69,5 +92,29 @@ impl RelayConfig {
             sweep_interval: Duration::from_secs(10),
             poll_nonce_ttl: Duration::from_secs(300),
         }
+    }
+
+    /// Attach a grace epoch. Rejects a grace `epoch_id` equal to the primary epoch.
+    pub fn with_grace_epoch(mut self, grace: GraceEpoch) -> Result<Self, &'static str> {
+        self.grace_epoch = Some(grace);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate epoch configuration. A grace epoch must not reuse the primary `epoch_id`.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(grace) = self.grace_epoch {
+            if grace.epoch_id == self.epoch_id {
+                return Err("grace epoch_id must differ from the primary epoch_id");
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the active grace epoch at `now_secs`, if configured and not expired.
+    pub fn active_grace_epoch(&self, now_secs: u64) -> Option<&GraceEpoch> {
+        self.grace_epoch
+            .as_ref()
+            .filter(|grace| grace.epoch_id != self.epoch_id && grace.is_active_at(now_secs))
     }
 }

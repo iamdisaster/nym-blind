@@ -49,6 +49,25 @@ pub struct RelayArgs {
     /// `epoch_seed`, and PoW parameters automatically across operators.
     #[arg(long)]
     pub topology: Option<PathBuf>,
+    /// Optional unsigned epoch topology JSON (`epoch_id`, `epoch_seed`, `relays`, PoW params).
+    /// Does not verify M-of-N signatures. Still checks this relay's live address against the file.
+    #[arg(long = "unsigned-topology", conflicts_with = "topology")]
+    pub unsigned_topology: Option<PathBuf>,
+    /// Optional signed topology whose epoch becomes the grace epoch during cutover.
+    #[arg(long = "grace-topology")]
+    pub grace_topology: Option<PathBuf>,
+    /// Optional unsigned topology whose epoch becomes the grace epoch during cutover.
+    #[arg(long = "grace-unsigned-topology", conflicts_with = "grace_topology")]
+    pub grace_unsigned_topology: Option<PathBuf>,
+    /// Grace epoch identifier accepted alongside the primary epoch.
+    #[arg(long = "grace-epoch-id")]
+    pub grace_epoch_id: Option<u64>,
+    /// 64-char hex seed for the grace epoch.
+    #[arg(long = "grace-epoch-seed")]
+    pub grace_epoch_seed: Option<String>,
+    /// Unix timestamp after which the grace epoch is rejected. Omit for no expiry.
+    #[arg(long = "grace-until")]
+    pub grace_until: Option<u64>,
     /// Optional pinned trusted directory-authority pubkey hex when `--topology` is used (repeatable).
     #[arg(long = "trust-authority")]
     pub trust_authorities: Vec<String>,
@@ -107,6 +126,19 @@ struct RelayFileConfig {
     /// Optional path to M-of-N signed `topology.json`.
     #[serde(default)]
     topology: Option<String>,
+    /// Optional path to an unsigned epoch topology JSON snapshot.
+    #[serde(default)]
+    unsigned_topology: Option<String>,
+    #[serde(default)]
+    grace_topology: Option<String>,
+    #[serde(default)]
+    grace_unsigned_topology: Option<String>,
+    #[serde(default)]
+    grace_epoch_id: Option<u64>,
+    #[serde(default)]
+    grace_epoch_seed: Option<String>,
+    #[serde(default)]
+    grace_until: Option<u64>,
     /// Optional pinned authority pubkey hex strings when `topology` is set.
     #[serde(default)]
     trust_authorities: Vec<String>,
@@ -163,6 +195,28 @@ struct RawAuthoritySigEntry {
     signature: String,
 }
 
+fn default_unsigned_pow_bucket_secs() -> u64 {
+    60
+}
+
+fn default_unsigned_pow_bits() -> u8 {
+    8
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUnsignedTopology {
+    epoch_id: u64,
+    epoch_seed: String,
+    #[serde(default)]
+    initial_time_secs: u64,
+    #[serde(default = "default_unsigned_pow_bucket_secs")]
+    pow_bucket_secs: u64,
+    #[serde(default = "default_unsigned_pow_bits")]
+    default_pow_bits: u8,
+    relays: Vec<RawRelayManifestEntry>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawTopologyManifest {
     #[serde(default = "default_manifest_version")]
@@ -198,18 +252,10 @@ pub fn load_and_verify_relay_topology(
     trust_authorities_hex: &[String],
     min_threshold: Option<usize>,
 ) -> Result<VerifiedRelayTopology, String> {
-    let text = fs::read_to_string(path).map_err(|e| {
-        format!(
-            "failed reading topology manifest {}: {e}",
-            path.display()
-        )
-    })?;
-    let raw: RawTopologyManifest = serde_json::from_str(&text).map_err(|e| {
-        format!(
-            "failed parsing topology manifest {}: {e}",
-            path.display()
-        )
-    })?;
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading topology manifest {}: {e}", path.display()))?;
+    let raw: RawTopologyManifest = serde_json::from_str(&text)
+        .map_err(|e| format!("failed parsing topology manifest {}: {e}", path.display()))?;
 
     let epoch_seed = EpochSeed::from_bytes(decode_32_hex(&raw.epoch_seed, "epoch_seed")?);
 
@@ -272,7 +318,9 @@ pub fn load_and_verify_relay_topology(
     }
 
     if trust_authorities_hex.is_empty() {
-        let req = min_threshold.unwrap_or(raw.threshold_m).max(raw.threshold_m);
+        let req = min_threshold
+            .unwrap_or(raw.threshold_m)
+            .max(raw.threshold_m);
         let _ = verify_topology_signatures(&canonical_payload, &parsed_sigs, &auth_set, req)?;
     } else {
         let mut trusted_set = HashSet::with_capacity(trust_authorities_hex.len());
@@ -315,6 +363,86 @@ pub fn load_and_verify_relay_topology(
         default_pow_bits: raw.default_pow_bits,
         relays: relay_map,
     })
+}
+
+/// Load an unsigned epoch topology JSON snapshot without M-of-N verification.
+pub fn load_unsigned_relay_topology(path: &Path) -> Result<VerifiedRelayTopology, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading unsigned topology {}: {e}", path.display()))?;
+    let raw: RawUnsignedTopology = serde_json::from_str(&text)
+        .map_err(|e| format!("failed parsing unsigned topology {}: {e}", path.display()))?;
+    if raw.pow_bucket_secs == 0 {
+        return Err("unsigned topology pow_bucket_secs must be >= 1".to_string());
+    }
+    let epoch_seed = EpochSeed::from_bytes(decode_32_hex(&raw.epoch_seed, "epoch_seed")?);
+    let mut relay_map = HashMap::with_capacity(raw.relays.len());
+    for entry in &raw.relays {
+        let rid = RelayId::from_bytes(decode_32_hex(&entry.relay_id, "relay_id")?);
+        if entry.address.trim().is_empty() {
+            return Err(format!("empty address for relay {rid}"));
+        }
+        if relay_map.insert(rid, entry.address.clone()).is_some() {
+            return Err(format!("duplicate relay_id {rid}"));
+        }
+    }
+    if relay_map.is_empty() {
+        return Err("unsigned topology must contain at least one relay".to_string());
+    }
+    Ok(VerifiedRelayTopology {
+        epoch_id: raw.epoch_id,
+        epoch_seed,
+        initial_time_secs: raw.initial_time_secs,
+        pow_bucket_secs: raw.pow_bucket_secs,
+        default_pow_bits: raw.default_pow_bits,
+        relays: relay_map,
+    })
+}
+
+fn apply_grace_epoch_args(args: &mut RelayArgs) -> Result<(), String> {
+    let loaded = if let Some(path) = args.grace_topology.as_deref() {
+        Some(load_and_verify_relay_topology(
+            path,
+            &args.trust_authorities,
+            args.min_threshold,
+        )?)
+    } else if let Some(path) = args.grace_unsigned_topology.as_deref() {
+        Some(load_unsigned_relay_topology(path)?)
+    } else {
+        None
+    };
+
+    if let Some(verified) = loaded {
+        if let Some(exp_id) = args.grace_epoch_id {
+            if exp_id != verified.epoch_id {
+                return Err(format!(
+                    "explicit grace_epoch_id={exp_id} conflicts with grace topology epoch_id={}",
+                    verified.epoch_id
+                ));
+            }
+        }
+        if let Some(ref exp_seed_hex) = args.grace_epoch_seed {
+            let exp_seed = EpochSeed::from_bytes(decode_32_hex(exp_seed_hex, "grace_epoch_seed")?);
+            if exp_seed != verified.epoch_seed {
+                return Err(
+                    "explicit grace_epoch_seed conflicts with grace topology epoch_seed"
+                        .to_string(),
+                );
+            }
+        }
+        args.grace_epoch_id = Some(verified.epoch_id);
+        args.grace_epoch_seed = Some(hex::encode(verified.epoch_seed.as_bytes()));
+    }
+
+    match (args.grace_epoch_id, args.grace_epoch_seed.as_deref()) {
+        (None, None) => Ok(()),
+        (Some(grace_id), Some(_)) => {
+            if args.epoch_id == Some(grace_id) {
+                return Err("grace epoch_id must differ from the primary epoch_id".to_string());
+            }
+            Ok(())
+        }
+        _ => Err("grace epoch requires both --grace-epoch-id and --grace-epoch-seed".to_string()),
+    }
 }
 
 /// Verify that a running relay's `(relay_id, actual_address)` does not contradict its entry
@@ -416,6 +544,28 @@ pub fn prepare_relay(
         .topology
         .clone()
         .or_else(|| blank_to_none(file.topology).map(PathBuf::from));
+    args.unsigned_topology = args
+        .unsigned_topology
+        .clone()
+        .or_else(|| blank_to_none(file.unsigned_topology).map(PathBuf::from));
+    args.grace_topology = args
+        .grace_topology
+        .clone()
+        .or_else(|| blank_to_none(file.grace_topology).map(PathBuf::from));
+    args.grace_unsigned_topology = args
+        .grace_unsigned_topology
+        .clone()
+        .or_else(|| blank_to_none(file.grace_unsigned_topology).map(PathBuf::from));
+    args.grace_epoch_id = args.grace_epoch_id.or(file.grace_epoch_id);
+    args.grace_epoch_seed =
+        blank_to_none(args.grace_epoch_seed).or_else(|| blank_to_none(file.grace_epoch_seed));
+    args.grace_until = args.grace_until.or(file.grace_until);
+    if args.topology.is_some() && args.unsigned_topology.is_some() {
+        return Err("pass only one of --topology or --unsigned-topology".to_string());
+    }
+    if args.grace_topology.is_some() && args.grace_unsigned_topology.is_some() {
+        return Err("pass only one of --grace-topology or --grace-unsigned-topology".to_string());
+    }
     if args.trust_authorities.is_empty() && !file.trust_authorities.is_empty() {
         args.trust_authorities = file.trust_authorities;
     }
@@ -433,11 +583,8 @@ pub fn prepare_relay(
     args.surbs_per_frame = Some(args.surbs_per_frame.or(file.surbs_per_frame).unwrap_or(1));
 
     if let Some(ref topo_path) = args.topology {
-        let verified = load_and_verify_relay_topology(
-            topo_path,
-            &args.trust_authorities,
-            args.min_threshold,
-        )?;
+        let verified =
+            load_and_verify_relay_topology(topo_path, &args.trust_authorities, args.min_threshold)?;
         if let Some(exp_id) = explicit_epoch_id {
             if exp_id != verified.epoch_id {
                 return Err(format!(
@@ -459,6 +606,29 @@ pub fn prepare_relay(
         args.pow_base_bits = Some(explicit_pow_bits.unwrap_or(verified.default_pow_bits));
         args.pow_bucket_secs = Some(verified.pow_bucket_secs);
         args.initial_time_secs = Some(verified.initial_time_secs);
+    } else if let Some(ref topo_path) = args.unsigned_topology {
+        let verified = load_unsigned_relay_topology(topo_path)?;
+        if let Some(exp_id) = explicit_epoch_id {
+            if exp_id != verified.epoch_id {
+                return Err(format!(
+                    "explicit epoch_id={exp_id} conflicts with unsigned topology epoch_id={}",
+                    verified.epoch_id
+                ));
+            }
+        }
+        if let Some(ref exp_seed_hex) = explicit_epoch_seed {
+            let exp_seed = EpochSeed::from_bytes(decode_32_hex(exp_seed_hex, "epoch_seed")?);
+            if exp_seed != verified.epoch_seed {
+                return Err(
+                    "explicit epoch_seed conflicts with unsigned topology epoch_seed".to_string(),
+                );
+            }
+        }
+        args.epoch_id = Some(verified.epoch_id);
+        args.epoch_seed = Some(hex::encode(verified.epoch_seed.as_bytes()));
+        args.pow_base_bits = Some(explicit_pow_bits.unwrap_or(verified.default_pow_bits));
+        args.pow_bucket_secs = Some(verified.pow_bucket_secs);
+        args.initial_time_secs = Some(verified.initial_time_secs);
     } else {
         args.epoch_id = Some(explicit_epoch_id.unwrap_or(1));
         args.epoch_seed = explicit_epoch_seed;
@@ -466,6 +636,8 @@ pub fn prepare_relay(
         args.pow_bucket_secs = Some(60);
         args.initial_time_secs = Some(0);
     }
+
+    apply_grace_epoch_args(&mut args)?;
 
     let identity = match blank_to_none(args.identity).or_else(|| blank_to_none(file.identity)) {
         Some(raw) => parse_identity(&raw)?,
@@ -545,13 +717,27 @@ pub async fn wait_shutdown_signal() {
 
 /// Connect the relay, print `READY`, and run until a shutdown signal.
 pub async fn cmd_relay(args: RelayArgs, nym_mode: NymMixnetMode) -> Result<(), String> {
-    let verified_topo = match args.topology.as_deref() {
-        Some(path) => Some(load_and_verify_relay_topology(
+    let verified_topo = if let Some(path) = args.topology.as_deref() {
+        Some(load_and_verify_relay_topology(
             path,
             &args.trust_authorities,
             args.min_threshold,
-        )?),
-        None => None,
+        )?)
+    } else if let Some(path) = args.unsigned_topology.as_deref() {
+        Some(load_unsigned_relay_topology(path)?)
+    } else {
+        None
+    };
+    let grace_address_topo = if let Some(path) = args.grace_topology.as_deref() {
+        Some(load_and_verify_relay_topology(
+            path,
+            &args.trust_authorities,
+            args.min_threshold,
+        )?)
+    } else if let Some(path) = args.grace_unsigned_topology.as_deref() {
+        Some(load_unsigned_relay_topology(path)?)
+    } else {
+        None
     };
 
     let persistent = args.identity.as_deref() == Some("persistent");
@@ -585,14 +771,21 @@ pub async fn cmd_relay(args: RelayArgs, nym_mode: NymMixnetMode) -> Result<(), S
     eprintln!(
         "Connecting Blind Relay {relay_id} to live Nym mixnet (mode={nym_mode}, identity={identity})..."
     );
-    let relay_node = BlindRelayNode::builder()
+    let mut relay_builder = BlindRelayNode::builder()
         .relay_id(relay_id)
         .epoch_id(args.epoch_id.unwrap_or(1))
         .epoch_seed(epoch_seed)
         .pow_base_bits(args.pow_base_bits.unwrap_or(8))
         .pow_bucket_secs(args.pow_bucket_secs.unwrap_or(60))
         .initial_time_secs(args.initial_time_secs.unwrap_or(0))
-        .max_channels(args.max_channels.unwrap_or(4096))
+        .max_channels(args.max_channels.unwrap_or(4096));
+    if let (Some(grace_id), Some(grace_seed_hex)) =
+        (args.grace_epoch_id, args.grace_epoch_seed.as_deref())
+    {
+        let grace_seed = EpochSeed::from_bytes(decode_32_hex(grace_seed_hex, "grace_epoch_seed")?);
+        relay_builder = relay_builder.grace_epoch(grace_id, grace_seed, args.grace_until);
+    }
+    let relay_node = relay_builder
         .nym_mode(nym_mode)
         .surbs_per_frame(args.surbs_per_frame.unwrap_or(1))
         .preferred_gateway(args.gateway)
@@ -605,6 +798,13 @@ pub async fn cmd_relay(args: RelayArgs, nym_mode: NymMixnetMode) -> Result<(), S
 
     let addr = relay_node.public_nym_address();
     if let Some(ref topo) = verified_topo {
+        if let Err(err) = verify_relay_address_matches_topology(topo, relay_node.relay_id(), &addr)
+        {
+            let _ = relay_node.shutdown().await;
+            return Err(err);
+        }
+    }
+    if let Some(ref topo) = grace_address_topo {
         if let Err(err) = verify_relay_address_matches_topology(topo, relay_node.relay_id(), &addr)
         {
             let _ = relay_node.shutdown().await;
@@ -876,5 +1076,71 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsigned_topology_flag_loads_epoch_params_without_signatures() {
+        let dir = std::env::temp_dir().join(format!(
+            "blind-relay-unsigned-topo-test-{}",
+            rand::random::<u64>()
+        ));
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let topo_path = dir.join("unsigned_topo.json");
+        let rid = RelayId::from_bytes([0x11u8; 32]);
+        let seed = EpochSeed::from_bytes([0x7Au8; 32]);
+        let json = serde_json::json!({
+            "epoch_id": 4,
+            "epoch_seed": hex::encode(seed.as_bytes()),
+            "relays": [
+                { "relay_id": rid.to_string(), "address": "Relay1Client.EncKey@Gateway1" }
+            ]
+        });
+        assert!(fs::write(&topo_path, json.to_string()).is_ok());
+
+        let mut args = empty_args(None);
+        args.unsigned_topology = Some(topo_path.clone());
+        let (resolved, _) = match prepare_relay(args, None) {
+            Ok(v) => v,
+            Err(e) => panic!("prepare_relay with --unsigned-topology failed: {e}"),
+        };
+        assert_eq!(resolved.epoch_id, Some(4));
+        assert_eq!(
+            resolved.epoch_seed.as_deref(),
+            Some(hex::encode(seed.as_bytes()).as_str())
+        );
+        assert_eq!(resolved.pow_bucket_secs, Some(60));
+        assert_eq!(resolved.pow_base_bits, Some(8));
+        assert_eq!(resolved.initial_time_secs, Some(0));
+
+        let verified = match load_unsigned_relay_topology(&topo_path) {
+            Ok(v) => v,
+            Err(e) => panic!("unsigned load: {e}"),
+        };
+        assert!(verify_relay_address_matches_topology(
+            &verified,
+            rid,
+            "Relay1Client.EncKey@Gateway1"
+        )
+        .is_ok());
+        assert!(
+            verify_relay_address_matches_topology(&verified, rid, "WrongClient.Key@OtherGw")
+                .is_err()
+        );
+
+        let mut both = empty_args(None);
+        both.topology = Some(topo_path.clone());
+        both.unsigned_topology = Some(topo_path);
+        assert!(prepare_relay(both, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grace_epoch_flags_reject_identical_primary_epoch_id() {
+        let mut args = empty_args(None);
+        args.epoch_id = Some(2);
+        args.grace_epoch_id = Some(2);
+        args.grace_epoch_seed = Some(hex::encode([0x11u8; 32]));
+        assert!(prepare_relay(args, None).is_err());
     }
 }

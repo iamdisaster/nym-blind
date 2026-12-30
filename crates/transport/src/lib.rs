@@ -22,6 +22,7 @@ pub mod error;
 pub mod manifest;
 pub mod session;
 pub mod topology;
+pub mod unsigned;
 
 pub use arq::{
     AckOutcome, PiggybackMeta, RecvInsertStatus, RecvReorderBuffer, RttEstimator, SendWindow,
@@ -33,4 +34,8 @@ pub use manifest::{
     AuthoritySignature, ManifestRelayEntry, SignedTopologyManifest, MANIFEST_SCHEMA_VERSION,
 };
 pub use session::{ActiveRelaySnapshot, BlindStream, BlindStreamHandle, SessionStats};
-pub use topology::{EpochTopology, RelayDescriptor};
+pub use topology::{
+    EpochTopology, RelayDescriptor, DEFAULT_UNSIGNED_INITIAL_TIME_SECS, DEFAULT_UNSIGNED_POW_BITS,
+    DEFAULT_UNSIGNED_POW_BUCKET_SECS,
+};
+pub use unsigned::{load_unsigned_topology_json, UnsignedRelayEntry, UnsignedTopologySnapshot};

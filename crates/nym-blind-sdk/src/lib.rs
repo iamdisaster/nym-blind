@@ -45,10 +45,13 @@ pub use manifest::{
 pub use mixnet_adapter::{MixnetError, NymMixnetMode};
 pub use node::{BlindListener, BlindNode, BlindNodeBuilder};
 pub use relay::{BlindRelayNode, BlindRelayNodeBuilder, RelayConfig, RelayStats};
+pub use transport::{load_unsigned_topology_json, UnsignedTopologySnapshot};
 pub use transport::{
     ActiveRelaySnapshot, AuthoritySignature, BlindStream, BlindStreamHandle, EpochTopology,
     ManifestRelayEntry, RecoveryProfile, RelayDescriptor, SessionStats as SessionMetrics,
     SessionStats, SignedTopologyManifest, TransportConfig, DEFAULT_RENDEZVOUS_K,
+    DEFAULT_UNSIGNED_INITIAL_TIME_SECS, DEFAULT_UNSIGNED_POW_BITS,
+    DEFAULT_UNSIGNED_POW_BUCKET_SECS,
 };
 pub use wire::TrafficProfile;
 
@@ -121,7 +124,8 @@ mod tests {
             .nym_mode(NymMixnetMode::NymDefault)
             .validate_offline();
         assert!(validated.is_ok());
-        if let Ok((_id, topo, cfg)) = validated {
+        if let Ok((_id, topo, grace, _expires, cfg)) = validated {
+            assert!(grace.is_none());
             assert_eq!(topo.len(), 4);
             assert!(!cfg.enable_wake_capsule_fallback);
             assert_eq!(
@@ -129,6 +133,51 @@ mod tests {
                 TrafficProfile::ConstantRate { interval_ms: 200 }
             );
             assert_eq!(cfg.recovery_profile, RecoveryProfile::ConstantRateCoverFec);
+        }
+    }
+
+    #[test]
+    fn builder_accepts_unsigned_topology_and_optional_grace_epoch() {
+        let relays = (1u8..=4)
+            .map(|i| relay_descriptor(RelayId::from_bytes([i; 32]), format!("nym-relay-addr-{i}")))
+            .collect::<Vec<_>>();
+        let unsigned = match EpochTopology::from_unsigned(
+            2,
+            EpochSeed::from_bytes([0x22; 32]),
+            relays.clone(),
+            60,
+            0,
+            8,
+        ) {
+            Ok(topo) => topo,
+            Err(e) => panic!("unsigned topology failed: {e}"),
+        };
+        let grace = match EpochTopology::from_unsigned(
+            1,
+            EpochSeed::from_bytes([0x11; 32]),
+            relays,
+            60,
+            0,
+            8,
+        ) {
+            Ok(topo) => topo,
+            Err(e) => panic!("grace topology failed: {e}"),
+        };
+
+        let validated = BlindNode::builder()
+            .ephemeral_identity()
+            .unsigned_topology(unsigned)
+            .grace_topology(grace)
+            .grace_expires_at_unix_secs(4_000_000_000)
+            .validate_offline();
+        assert!(validated.is_ok());
+        if let Ok((_id, topo, grace, expires, _cfg)) = validated {
+            assert_eq!(topo.epoch_id(), 2);
+            match grace {
+                Some(grace_topo) => assert_eq!(grace_topo.epoch_id(), 1),
+                None => panic!("expected grace topology"),
+            }
+            assert_eq!(expires, Some(4_000_000_000));
         }
     }
 }

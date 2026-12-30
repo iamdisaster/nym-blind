@@ -34,11 +34,21 @@ enum TopologySource {
     Verified(Box<EpochTopology>),
 }
 
+type ValidatedNodeConfig = (
+    IdentityKeypair,
+    EpochTopology,
+    Option<EpochTopology>,
+    Option<u64>,
+    TransportConfig,
+);
+
 /// Ergonomic builder for constructing and connecting a [`BlindNode`] on the live Nym mixnet.
 #[derive(Debug)]
 pub struct BlindNodeBuilder {
     identity: IdentitySource,
     topology: Option<TopologySource>,
+    grace_topology: Option<EpochTopology>,
+    grace_expires_at_unix_secs: Option<u64>,
     trust_authorities: Vec<PeerId>,
     min_threshold: Option<usize>,
     traffic_profile: Option<TrafficProfile>,
@@ -64,6 +74,8 @@ impl BlindNodeBuilder {
         Self {
             identity: IdentitySource::Ephemeral,
             topology: None,
+            grace_topology: None,
+            grace_expires_at_unix_secs: None,
             trust_authorities: Vec::new(),
             min_threshold: None,
             traffic_profile: None,
@@ -110,6 +122,30 @@ impl BlindNodeBuilder {
     /// Supply an already-verified [`EpochTopology`].
     pub fn verified_topology(mut self, topology: EpochTopology) -> Self {
         self.topology = Some(TopologySource::Verified(Box::new(topology)));
+        self
+    }
+
+    /// Supply an unsigned / deterministic [`EpochTopology`].
+    ///
+    /// This is an explicit alias of [`Self::verified_topology`] for callers that
+    /// constructed the topology with [`EpochTopology::from_unsigned`] and are not
+    /// using M-of-N [`SignedTopologyManifest`] verification.
+    pub fn unsigned_topology(self, topology: EpochTopology) -> Self {
+        self.verified_topology(topology)
+    }
+
+    /// Accept a second epoch topology during a cutover grace window.
+    ///
+    /// Listen opens intro and wake slots on both epochs. Dial tries the primary
+    /// epoch first and falls back to this grace topology on `PeerOffline` or timeout.
+    pub fn grace_topology(mut self, topology: EpochTopology) -> Self {
+        self.grace_topology = Some(topology);
+        self
+    }
+
+    /// Unix timestamp after which [`Self::grace_topology`] is ignored.
+    pub fn grace_expires_at_unix_secs(mut self, expires_at_unix_secs: u64) -> Self {
+        self.grace_expires_at_unix_secs = Some(expires_at_unix_secs);
         self
     }
 
@@ -178,9 +214,7 @@ impl BlindNodeBuilder {
         self
     }
 
-    pub(crate) fn validate_offline(
-        &self,
-    ) -> Result<(IdentityKeypair, EpochTopology, TransportConfig), SdkError> {
+    pub(crate) fn validate_offline(&self) -> Result<ValidatedNodeConfig, SdkError> {
         let identity = match &self.identity {
             IdentitySource::Ephemeral => IdentityKeypair::generate(&mut OsRng),
             IdentitySource::InMemory(kp) => (**kp).clone(),
@@ -189,7 +223,7 @@ impl BlindNodeBuilder {
 
         let topo_src = self.topology.as_ref().ok_or_else(|| {
             SdkError::Config(
-                "missing epoch topology: call `.topology_file(...)` or `.topology_manifest(...)`"
+                "missing epoch topology: call `.topology_file(...)`, `.topology_manifest(...)`, `.verified_topology(...)`, or `.unsigned_topology(...)`"
                     .to_string(),
             )
         })?;
@@ -225,12 +259,27 @@ impl BlindNodeBuilder {
             cfg.recovery_profile = rec_profile;
         }
 
-        Ok((identity, topology, cfg))
+        if let Some(grace) = self.grace_topology.as_ref() {
+            if grace.epoch_id() == topology.epoch_id() {
+                return Err(SdkError::Config(
+                    "grace epoch_id must differ from the primary epoch_id".to_string(),
+                ));
+            }
+        }
+
+        Ok((
+            identity,
+            topology,
+            self.grace_topology.clone(),
+            self.grace_expires_at_unix_secs,
+            cfg,
+        ))
     }
 
     /// Verify the epoch topology, bootstrap ephemeral Nym mixnet gateway clients, and build [`BlindNode`].
     pub async fn build(self) -> Result<BlindNode, SdkError> {
-        let (identity, topology, cfg) = self.validate_offline()?;
+        let (identity, topology, grace_topology, grace_expires_at_unix_secs, cfg) =
+            self.validate_offline()?;
         let backend: Arc<dyn MixnetBackend> = NymSdkBackend::new(NymSdkBackendConfig {
             mixnet_mode: self.nym_mode,
             surbs_per_frame: self.surbs_per_frame.max(1),
@@ -239,7 +288,15 @@ impl BlindNodeBuilder {
         });
 
         let recovery_profile = cfg.recovery_profile;
-        let endpoint = BlindEndpoint::new(identity, topology, backend, cfg).await?;
+        let endpoint = BlindEndpoint::new_with_grace(
+            identity,
+            topology,
+            grace_topology,
+            grace_expires_at_unix_secs,
+            backend,
+            cfg,
+        )
+        .await?;
         Ok(BlindNode {
             endpoint,
             nym_mode: self.nym_mode,

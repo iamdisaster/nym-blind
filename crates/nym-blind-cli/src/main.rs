@@ -245,4 +245,68 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cli_unsigned_topology_flag_is_accepted_for_listen_dial_expose_and_forward() {
+        let listen = Cli::try_parse_from([
+            "nym-blind",
+            "listen",
+            "--unsigned-topology",
+            "unsigned.json",
+        ]);
+        assert!(listen.is_ok());
+        if let Ok(Cli {
+            command: Command::Listen(args),
+            ..
+        }) = listen
+        {
+            assert_eq!(
+                args.unsigned_topology.as_deref(),
+                Some(std::path::Path::new("unsigned.json"))
+            );
+            assert!(args.topology.is_none());
+        }
+
+        let dial = Cli::try_parse_from([
+            "nym-blind",
+            "dial",
+            "--peer",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "--unsigned-topology",
+            "unsigned.json",
+        ]);
+        assert!(dial.is_ok());
+
+        let expose = Cli::try_parse_from([
+            "nym-blind",
+            "expose",
+            "--target",
+            "127.0.0.1:22",
+            "--unsigned-topology",
+            "unsigned.json",
+        ]);
+        assert!(expose.is_ok());
+
+        let forward = Cli::try_parse_from([
+            "nym-blind",
+            "forward",
+            "--peer",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "--bind",
+            "127.0.0.1:9090",
+            "--unsigned-topology",
+            "unsigned.json",
+        ]);
+        assert!(forward.is_ok());
+
+        let both = Cli::try_parse_from([
+            "nym-blind",
+            "listen",
+            "--topology",
+            "signed.json",
+            "--unsigned-topology",
+            "unsigned.json",
+        ]);
+        assert!(both.is_err());
+    }
 }

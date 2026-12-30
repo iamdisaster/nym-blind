@@ -10,7 +10,7 @@ use mixnet_adapter::{
 use rand::rngs::OsRng;
 use rand::RngCore;
 
-use crate::{BlindRelay, BlindRelayHandle, RelayConfig, RelayStats};
+use crate::{BlindRelay, BlindRelayHandle, GraceEpoch, RelayConfig, RelayStats};
 
 const RELAY_ID_FILENAME: &str = "blind_relay_id";
 
@@ -115,8 +115,7 @@ pub fn resolve_persistent_relay_id(
         file.sync_all()
             .map_err(|e| format!("failed syncing {}: {e}", tmp.display()))?;
         drop(file);
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("failed replacing {}: {e}", path.display()))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("failed replacing {}: {e}", path.display()))?;
     }
 
     Ok(resolved)
@@ -128,6 +127,7 @@ pub struct BlindRelayNodeBuilder {
     relay_id: Option<RelayId>,
     epoch_id: u64,
     epoch_seed: Option<EpochSeed>,
+    grace_epoch: Option<GraceEpoch>,
     pow_base_bits: u8,
     pow_bucket_secs: u64,
     initial_time_secs: u64,
@@ -154,6 +154,7 @@ impl BlindRelayNodeBuilder {
             relay_id: None,
             epoch_id: 1,
             epoch_seed: None,
+            grace_epoch: None,
             pow_base_bits: 8,
             pow_bucket_secs: 60,
             initial_time_secs: 0,
@@ -183,6 +184,24 @@ impl BlindRelayNodeBuilder {
     /// Set the 32-byte [`EpochSeed`] used for PoW challenge derivation (generated randomly if omitted).
     pub fn epoch_seed(mut self, epoch_seed: EpochSeed) -> Self {
         self.epoch_seed = Some(epoch_seed);
+        self
+    }
+
+    /// Accept a second epoch during a cutover grace window.
+    ///
+    /// `expires_at_unix_secs` of `None` keeps the grace epoch active until process restart
+    /// or reconfiguration. The grace `epoch_id` must differ from the primary epoch.
+    pub fn grace_epoch(
+        mut self,
+        epoch_id: u64,
+        epoch_seed: EpochSeed,
+        expires_at_unix_secs: Option<u64>,
+    ) -> Self {
+        self.grace_epoch = Some(GraceEpoch {
+            epoch_id,
+            epoch_seed,
+            expires_at_unix_secs,
+        });
         self
     }
 
@@ -287,9 +306,12 @@ impl BlindRelayNodeBuilder {
                 c.pow_bucket_secs = self.pow_bucket_secs.max(1);
                 c.initial_time_secs = self.initial_time_secs;
                 c.max_channels = self.max_channels.max(1);
+                c.grace_epoch = self.grace_epoch;
                 c
             }
         };
+        cfg.validate()
+            .map_err(|e| MixnetError::Backend(e.to_string()))?;
 
         let active_relay_id = cfg.relay_id;
         let active_epoch_id = cfg.epoch_id;

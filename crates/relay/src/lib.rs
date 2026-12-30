@@ -18,9 +18,12 @@ pub mod node;
 pub mod service;
 pub mod wake_store;
 
-pub use config::RelayConfig;
+pub use config::{GraceEpoch, RelayConfig};
 pub use node::{
     read_stored_relay_id, resolve_persistent_relay_id, BlindRelayNode, BlindRelayNodeBuilder,
 };
 pub use service::{BlindRelay, BlindRelayHandle, RelayStats};
 pub use wake_store::{WakeRingBuffer, WakeStoreConfig, WakeStoreStats};
+
+#[cfg(test)]
+mod dual_epoch_tests;
