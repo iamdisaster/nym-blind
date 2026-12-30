@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 use clap::Args;
 use nym_blind_sdk::{
-    discover_unsigned_topology, format_announce_line, parse_relay_id_hex,
-    unsigned_topology_to_json, DiscoveryConfig, DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS,
-    DEFAULT_MIN_PERFORMANCE_SCORE,
+    discover_unsigned_topology_report, format_announce_line, parse_relay_id_hex,
+    unsigned_topology_to_json, DiscoveryConfig, DiscoveryMetadata, DEFAULT_EPOCH_BLOCKS,
+    DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
 };
 
 /// Flags for deterministic unsigned topology discovery.
@@ -73,25 +73,16 @@ pub async fn cmd_discover_topology(args: DiscoverTopologyArgs) -> Result<(), Str
         config.node_status_urls = args.node_status;
     }
 
-    let discovered = discover_unsigned_topology(&config)
+    let report = discover_unsigned_topology_report(&config)
         .await
         .map_err(|e| e.to_string())?;
-    let meta = &discovered.metadata;
-    eprintln!("Discovered unsigned topology:");
-    eprintln!("  Nyx height     : {}", meta.latest_height);
-    eprintln!("  Epoch          : {}", meta.epoch_id);
-    eprintln!("  Boundary       : {}", meta.boundary_height);
-    eprintln!(
-        "  Boundary hash  : {}",
-        hex::encode(meta.boundary_block_hash)
-    );
-    eprintln!("  Nodes scanned  : {}", meta.total_nodes_scanned);
-    eprintln!("  Active kept    : {}", meta.filtered_active_nodes);
-    eprintln!("  Blind relays   : {}", meta.valid_blind_relays);
-    match meta.grace_epoch_id {
-        Some(grace_id) => eprintln!("  Grace epoch    : {grace_id}"),
-        None => eprintln!("  Grace epoch    : none"),
-    }
+    print_discovery_summary(&report.metadata);
+    let Some(discovered) = report.discovered else {
+        return Err(
+            "discovery produced no usable relays: no bonded, active, high-score Nym nodes announced a unique nym-blind relay"
+                .to_string(),
+        );
+    };
 
     let primary_json = unsigned_topology_to_json(&discovered.primary).map_err(|e| e.to_string())?;
     if let Some(path) = args.out.as_ref() {
@@ -130,6 +121,45 @@ pub fn cmd_announce_line(args: AnnounceLineArgs) -> Result<(), String> {
     println!("{}", format_announce_line(relay_id, &args.nym_address));
     let _ = std::io::stdout().flush();
     Ok(())
+}
+
+fn print_discovery_summary(meta: &DiscoveryMetadata) {
+    eprintln!("Discovered unsigned topology:");
+    eprintln!("  latest_height               : {}", meta.latest_height);
+    eprintln!("  epoch_id                    : {}", meta.epoch_id);
+    eprintln!("  boundary_height             : {}", meta.boundary_height);
+    eprintln!(
+        "  boundary_block_hash         : {}",
+        hex::encode(meta.boundary_block_hash)
+    );
+    eprintln!(
+        "  epoch_seed                  : {}",
+        hex::encode(meta.epoch_seed.as_bytes())
+    );
+    match meta.grace_epoch_id {
+        Some(grace_id) => eprintln!("  grace_epoch_active          : yes ({grace_id})"),
+        None => eprintln!("  grace_epoch_active          : no"),
+    }
+    eprintln!(
+        "  explorer_nodes_fetched      : {}",
+        meta.explorer_nodes_fetched
+    );
+    eprintln!(
+        "  skimmed_nodes_fetched       : {}",
+        meta.skimmed_nodes_fetched
+    );
+    eprintln!(
+        "  active_high_score_nodes     : {}",
+        meta.active_high_score_nodes
+    );
+    eprintln!(
+        "  valid_announcements_found   : {}",
+        meta.valid_announcements_found
+    );
+    eprintln!(
+        "  valid_blind_relays          : {}",
+        meta.valid_blind_relays
+    );
 }
 
 fn write_json(path: &PathBuf, json: &str) -> Result<(), String> {

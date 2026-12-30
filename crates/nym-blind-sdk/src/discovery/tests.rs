@@ -201,6 +201,9 @@ fn filter_rejects_multi_line_nodes_low_score_inactive_and_collisions() {
     // node 5 is unbonded.
     let (relays, stats) = select_blind_relays(&config, &snapshot).unwrap();
     assert_eq!(stats.total_nodes_scanned, 5);
+    assert_eq!(stats.explorer_nodes_fetched, 5);
+    assert_eq!(stats.skimmed_nodes_fetched, 5);
+    assert_eq!(stats.active_high_score_nodes, 2);
     assert_eq!(relays.len(), 1);
     assert_eq!(relays[0].relay_id, RelayId::from_bytes([0xA1; 32]));
     assert_eq!(relays[0].address.as_str(), addr_a);
@@ -245,6 +248,57 @@ fn filter_drops_duplicate_relay_id_and_sorts_canonically() {
     let (relays, _) = select_blind_relays(&config, &snapshot).unwrap();
     assert_eq!(relays.len(), 1);
     assert_eq!(relays[0].relay_id, RelayId::from_bytes([0x33; 32]));
+}
+
+#[test]
+fn inactive_sybil_copying_honest_announcement_cannot_knock_honest_node_out() {
+    let config = test_config();
+    let honest_addr = nym_addr(14);
+    let snapshot = DirectorySnapshot {
+        explorer: vec![
+            explorer_node(
+                1,
+                "honest",
+                true,
+                "100000000",
+                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
+            ),
+            explorer_node(
+                2,
+                "sybil-inactive",
+                true,
+                "100",
+                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
+            ),
+            explorer_node(
+                3,
+                "sybil-unbonded",
+                false,
+                "100",
+                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
+            ),
+            explorer_node(
+                4,
+                "sybil-low-score",
+                true,
+                "100",
+                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
+            ),
+        ],
+        skimmed: skimmed_map(&[
+            (1, serde_json::json!("EntryGateway"), Some(0.99)),
+            (2, serde_json::json!("Inactive"), Some(0.99)),
+            (3, serde_json::json!("EntryGateway"), Some(0.99)),
+            (4, serde_json::json!("ExitGateway"), Some(0.10)),
+        ]),
+    };
+
+    let (relays, stats) = select_blind_relays(&config, &snapshot).unwrap();
+    assert_eq!(stats.active_high_score_nodes, 1);
+    assert_eq!(stats.valid_announcements_found, 1);
+    assert_eq!(relays.len(), 1);
+    assert_eq!(relays[0].relay_id, RelayId::from_bytes([0xA1; 32]));
+    assert_eq!(relays[0].address.as_str(), honest_addr);
 }
 
 #[test]
@@ -426,7 +480,16 @@ async fn discover_unsigned_topology_e2e_loads_via_builder_and_cli_json() {
     assert_eq!(discovered.metadata.boundary_block_hash, [0xAA; 32]);
     assert_eq!(discovered.metadata.grace_epoch_id, Some(1));
     assert_eq!(discovered.metadata.total_nodes_scanned, 2);
+    assert_eq!(discovered.metadata.explorer_nodes_fetched, 2);
+    assert_eq!(discovered.metadata.skimmed_nodes_fetched, 2);
+    assert_eq!(discovered.metadata.active_high_score_nodes, 2);
+    assert_eq!(discovered.metadata.valid_announcements_found, 2);
     assert_eq!(discovered.metadata.valid_blind_relays, 2);
+    assert_eq!(
+        discovered.metadata.epoch_seed,
+        derive_epoch_seed(2, 200, &[0xAA; 32])
+    );
+    assert!(discovered.metadata.grace_active());
     assert_eq!(discovered.primary.epoch_id(), 2);
     assert_eq!(
         discovered.primary.pow_bucket_secs(),
@@ -466,4 +529,50 @@ async fn discover_unsigned_topology_e2e_loads_via_builder_and_cli_json() {
         .grace_topology(loaded_grace)
         .validate_offline();
     assert!(validated.is_ok());
+}
+
+#[tokio::test]
+async fn discover_report_keeps_diagnostics_when_no_announcements_survive() {
+    let config = test_config();
+    let mut http = MapDiscoveryHttp::new();
+    http.insert("http://rpc.test/status", rpc_status(250));
+    http.insert("http://rpc.test/block?height=200", rpc_block(0xAA));
+    let nodes = vec![explorer_node(
+        1,
+        "id-a",
+        true,
+        "5000",
+        "no announcement here",
+    )];
+    http.insert(
+        explorer_page_url("http://node-status.test", 0, EXPLORER_PAGE_SIZE),
+        explorer_page(&nodes),
+    );
+    http.insert(
+        skimmed_page_url("http://nym-api.test", 0, SKIMMED_PAGE_SIZE),
+        skimmed_page(&[(1, serde_json::json!("EntryGateway"), "0.99")]),
+    );
+
+    let report = discover_unsigned_topology_report_with(&config, &http)
+        .await
+        .unwrap();
+    assert!(report.discovered.is_none());
+    assert_eq!(report.metadata.latest_height, 250);
+    assert_eq!(report.metadata.epoch_id, 2);
+    assert_eq!(report.metadata.boundary_height, 200);
+    assert_eq!(
+        report.metadata.epoch_seed,
+        derive_epoch_seed(2, 200, &[0xAA; 32])
+    );
+    assert!(!report.metadata.grace_active());
+    assert_eq!(report.metadata.explorer_nodes_fetched, 1);
+    assert_eq!(report.metadata.skimmed_nodes_fetched, 1);
+    assert_eq!(report.metadata.active_high_score_nodes, 1);
+    assert_eq!(report.metadata.valid_announcements_found, 0);
+    assert_eq!(report.metadata.valid_blind_relays, 0);
+
+    let err = discover_unsigned_topology_with(&config, &http)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no usable relays"));
 }

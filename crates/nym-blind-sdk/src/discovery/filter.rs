@@ -16,8 +16,17 @@ use super::{DiscoveryConfig, DiscoveryError};
 pub struct FilterStats {
     /// Explorer nodes examined.
     pub total_nodes_scanned: usize,
+    /// Explorer nodes fetched from Node Status.
+    pub explorer_nodes_fetched: usize,
+    /// Skimmed role/performance rows fetched from the Nym API.
+    pub skimmed_nodes_fetched: usize,
     /// Nodes that passed bonded/stake/active-set/performance checks.
     pub filtered_active_nodes: usize,
+    /// Nodes that passed bonded/stake/active-set/performance checks.
+    pub active_high_score_nodes: usize,
+    /// Unique valid `nym-blind:` announcements kept after Active Set / score filters
+    /// and the one-announcement-per-identity rule, before collision dropping.
+    pub valid_announcements_found: usize,
     /// Relays remaining after announcement parsing and collision drops.
     pub valid_blind_relays: usize,
 }
@@ -33,15 +42,22 @@ pub struct FilterStats {
 ///    lines are ignored. A node with **more than one valid** announcement is
 ///    rejected entirely.
 /// 5. Enforce max 1 relay per Nym identity (`identity_key`, falling back to `node_id`).
-/// 6. If two kept nodes share a `relay_id` or Nym address, drop every node involved
-///    in that collision.
+/// 6. If two **already eligible** nodes share a `relay_id` or Nym address, drop every
+///    node involved in that collision. Inactive, unbonded, low-stake, or low-score
+///    nodes never reach this step, so a Sybil copy of an honest announcement cannot
+///    knock the honest node out.
 /// 7. Sort the remaining [`RelayDescriptor`]s by `relay_id`.
+///
+/// An empty relay list is returned with stats rather than an error so callers can
+/// still print live diagnostics when no `nym-blind:` announcements survive.
 pub fn select_blind_relays(
     config: &DiscoveryConfig,
     snapshot: &DirectorySnapshot,
 ) -> Result<(Vec<RelayDescriptor>, FilterStats), DiscoveryError> {
     let mut stats = FilterStats {
         total_nodes_scanned: snapshot.explorer.len(),
+        explorer_nodes_fetched: snapshot.explorer.len(),
+        skimmed_nodes_fetched: snapshot.skimmed.len(),
         ..FilterStats::default()
     };
 
@@ -68,6 +84,7 @@ pub fn select_blind_relays(
             continue;
         }
         stats.filtered_active_nodes += 1;
+        stats.active_high_score_nodes += 1;
 
         let details = node
             .description
@@ -95,6 +112,8 @@ pub fn select_blind_relays(
     }
 
     let kept: Vec<(u32, RelayId, String)> = candidates.into_iter().flatten().collect();
+    stats.valid_announcements_found = kept.len();
+    // Collision dropping runs only after Active Set / stake / score filtering.
     let deduped = drop_colliding_announcements(kept);
     let mut relays: Vec<RelayDescriptor> = deduped
         .into_iter()
@@ -105,13 +124,6 @@ pub fn select_blind_relays(
         .collect();
     relays.sort_by_key(|relay| relay.relay_id);
     stats.valid_blind_relays = relays.len();
-
-    if relays.is_empty() {
-        return Err(DiscoveryError::Empty(
-            "no bonded, active, high-score Nym nodes announced a unique nym-blind relay"
-                .to_string(),
-        ));
-    }
     Ok((relays, stats))
 }
 

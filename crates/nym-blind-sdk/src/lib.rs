@@ -35,10 +35,11 @@ mod node;
 pub use bytes::Bytes;
 pub use core_crypto::{BlindedPeerId, EpochSeed, IdentityKeypair, PeerId, RelayId};
 pub use discovery::{
-    discover_unsigned_topology, discover_unsigned_topology_with, format_announce_line,
+    discover_unsigned_topology, discover_unsigned_topology_report,
+    discover_unsigned_topology_report_with, discover_unsigned_topology_with, format_announce_line,
     parse_nym_blind_announcement, DiscoveredTopology, DiscoveryConfig, DiscoveryError,
-    DiscoveryHttp, DiscoveryMetadata, MapDiscoveryHttp, ReqwestDiscoveryHttp, DEFAULT_EPOCH_BLOCKS,
-    DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
+    DiscoveryHttp, DiscoveryMetadata, DiscoveryReport, MapDiscoveryHttp, ReqwestDiscoveryHttp,
+    DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
 };
 pub use error::SdkError;
 pub use keyfile::{

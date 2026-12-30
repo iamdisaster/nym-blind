@@ -24,6 +24,15 @@ pub enum DiscoveryError {
     /// Filtering produced no usable blind relays.
     #[error("discovery produced no usable relays: {0}")]
     Empty(String),
+
+    /// Filtering produced no usable blind relays, with live scan diagnostics.
+    #[error("discovery produced no usable relays: {message}")]
+    NoUsableRelays {
+        /// Human-readable reason.
+        message: String,
+        /// Epoch and directory counters collected before the empty result.
+        metadata: Box<super::DiscoveryMetadata>,
+    },
 }
 
 impl From<DiscoveryError> for crate::SdkError {
