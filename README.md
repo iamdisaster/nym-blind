@@ -66,7 +66,7 @@ mkdir -p keys
 ./target/release/keygen --label john  --out keys/john.key.json
 ```
 
-Start four relays. On one laptop, `nym-development` on the relays avoids saturating the local uplink. Clients stay on `nym-default`.
+Start four relays. On one computer, `nym-development` on the relays avoids saturating the local uplink. Clients stay on `nym-default`. 
 
 ```bash
 EPOCH_SEED="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
