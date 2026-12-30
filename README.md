@@ -26,7 +26,7 @@ Blind relays keep channel state in RAM. They forward fixed-size 1544-byte cells 
 - `nym-blind-sdk` embeds the same transport in another program: a messenger, a custom RPC service, or a relay.
 - `blind_relay` runs one RAM-only forwarding node. Relays are started separately from clients.
 
-`nym-default` is the mode for real use. `nym-development` is for a local multi-process test on one machine.
+`nym-default` is the mode for real use. `nym-development` is for a local multi-process test on one machine. Modes: [`nym-development_vs_nym_default.md`](nym-development_vs_nym_default.md)
 
 ## Requirements
 
