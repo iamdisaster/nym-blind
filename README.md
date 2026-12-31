@@ -51,7 +51,53 @@ That produces:
 ./target/release/verify_topology
 ```
 
-## Quickstart
+## Quickstart with an unsigned topology
+
+This local demo starts four relays, writes an unsigned topology, and echoes one message. Run the commands from the repository root.
+
+An unsigned file is not authenticated. Anyone who can replace it can change the relay list. Use this path for a local test. Both sides must load the same file: the same relays, the same `epoch_id`, and the same `epoch_seed`.
+
+Generate the two peer keys:
+
+```bash
+mkdir -p keys
+./target/release/keygen --label anna --out keys/anna.key.json
+./target/release/keygen --label john --out keys/john.key.json
+```
+
+Start the four relays and write the unsigned topology with the existing script. On one computer, put the relays on `nym-development`. The script needs `jq`. It waits for `READY`, writes `unsigned_topology.json`, and leaves the relays running.
+
+```bash
+NYM_MODE=nym-development ./scripts/setup_unsigned_topology.sh
+```
+
+Start Anna:
+
+```bash
+./target/release/nym-blind listen \
+  --key keys/anna.key.json \
+  --unsigned-topology unsigned_topology.json \
+  --recovery interactive \
+  --mode echo
+```
+
+In another terminal, dial Anna from John:
+
+```bash
+ANNA_PEER="$(./target/release/nym-blind pubkey --key keys/anna.key.json)"
+
+./target/release/nym-blind dial \
+  --key keys/john.key.json \
+  --unsigned-topology unsigned_topology.json \
+  --peer "$ANNA_PEER" \
+  --recovery interactive \
+  --message "Hello over live Nym blind relays." \
+  --verify-echo
+```
+
+Stop the relays with the `kill` line printed by the script, or with `pkill -x blind_relay`. The default relay identity is ephemeral, so a restart needs `./scripts/setup_unsigned_topology.sh` again and the new `unsigned_topology.json`.
+
+## Quickstart with a signed topology
 
 This local demo starts four relays, signs a topology, and echoes one message. Run the commands from the repository root.
 
