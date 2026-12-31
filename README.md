@@ -65,10 +65,10 @@ mkdir -p keys
 ./target/release/keygen --label john --out keys/john.key.json
 ```
 
-Start the four relays and write the unsigned topology with the existing script. On one computer, put the relays on `nym-development`. The script needs `jq`. It waits for `READY`, writes `unsigned_topology.json`, and leaves the relays running.
+Start the four relays and write the unsigned topology with the existing script. The script uses `nym-default`, needs `jq`, waits for `READY`, writes `unsigned_topology.json`, and leaves the relays running.
 
 ```bash
-NYM_MODE=nym-development ./scripts/setup_unsigned_topology.sh
+./scripts/setup_unsigned_topology.sh
 ```
 
 Start Anna:
