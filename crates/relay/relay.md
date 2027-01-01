@@ -1,177 +1,314 @@
-# Blind relay
+# relay
 
-A blind relay is a RAM-only forwarding node. Peers do not send session traffic directly to each other:
+The blind relay: a node that passes encrypted frames from one peer to another without knowing who either of them is. This crate contains the relay service, a builder to embed it, and the `blind_relay` program.
+
+## Contents
+
+- [What a relay knows](#what-a-relay-knows)
+- [Quick start](#quick-start)
+- [Running a real relay](#running-a-real-relay)
+- [Joining a topology](#joining-a-topology)
+- [Changing epoch](#changing-epoch)
+- [Options](#options)
+- [Config file](#config-file)
+- [How it works](#how-it-works)
+- [Limits and defaults](#limits-and-defaults)
+- [Statistics](#statistics)
+- [Using it from Rust](#using-it-from-rust)
+- [Troubleshooting](#troubleshooting)
+- [Tests](#tests)
+
+## What a relay knows
 
 ```text
-Peer A  →  Nym mixnet  →  blind relay  →  Nym mixnet / SURB  →  Peer B
+Peer A ──▶ Nym ──▶ relay ──▶ Nym ──▶ Peer B
+                    │
+                    └─ knows: a token, 1544 opaque bytes, a SURB for the answer
 ```
 
-The standalone binary is `blind_relay`. The same node can also start with `nym-blind relay` or `nym-blind blind-relay`. `nym-blind-sdk` re-exports `BlindRelayNode` for embedding.
+| A relay sees | A relay does not see |
+| --- | --- |
+| Random channel tokens | The `PeerId` of either side |
+| Blinded ids, different in every epoch | The Nym address of any peer |
+| Frames of fixed size and the time they arrive | The content or kind of session frames |
+| Requested lifetimes and proofs of work | Which two tokens belong to the same session |
 
-## What the relay sees
+Channels, slots and capsules live only in RAM. A restart forgets them all.
 
-The relay connects to the live Nym mixnet as its own Nym client and publishes a Nym address.
+Limits of this protection:
 
-Honest relay code:
+- A relay that already knows a `PeerId` can compute its blinded id, and so learn when that peer is listening or being called.
+- Session traffic uses different relays for each direction. If one operator runs both, they can compare timing. Use relays from different operators.
 
-- receives packets through Nym, after the mixnet strips the sender address
-- indexes live channels by an opaque 32-byte `RendezvousToken`
-- forwards a 1544-byte cell by replying with a single-use SURB
-- keeps channels, SURB queues, intro slots, and wake capsules in RAM
-
-Two identifiers matter:
-
-- `RelayId`: overlay id written into the topology, 32 bytes / 64 hex characters
-- Nym address: mixnet address of the form `identity.encryption@gateway`
-
-These are separate. Changing one does not by itself change the other.
-
-A session uses separate transmit and receive relays. Run at least four relays, preferably on separate hosts.
-
-## Start a relay
+## Quick start
 
 ```bash
-cargo build --release -p relay -p nym-blind-cli
+cargo build --release -p relay
 ./target/release/blind_relay
 ```
 
-Wait for `READY`. Startup prints:
+The relay connects to the real Nym network and prints:
 
 ```text
 Blind Relay started on live Nym mixnet (strictly blind):
   NymMode    : nym-default
   Identity   : ephemeral
-  RelayId    : <64-hex>
-  Address    : <nym-address>
+  RelayId    : <64 hex>
+  Address    : <nym address>
   Epoch      : 1
-  EpochSeed  : <64-hex>
-  Topology   : --relay <64-hex>=<nym-address>
-  Announce   : nym-blind:<64-hex>=<nym-address>
+  EpochSeed  : 1111111111111111111111111111111111111111111111111111111111111111
+  Topology   : --relay <64 hex>=<nym address>
+  Announce   : nym-blind:<64 hex>=<nym address>
 READY
 ```
 
-- Copy `Topology` into `sign-topology --relay ...` for a signed manifest.
-- Paste `Announce` into the Nym node's `description.toml` `details` if this relay should appear in `discover-topology`. Live discovery from Nym nodes is experimental and is not usable on mainnet yet.
+- `READY` on its own line means that the relay accepts traffic. Scripts can wait for it.
+- `Topology` is ready to paste into `nym-blind sign-topology`.
+- `Announce` is the line for the description of a Nym node, used by the experimental [discovery](../nym-blind-sdk/sdk.md#discovery).
 
-The default identity is ephemeral. Nym keys stay in RAM, so the Nym address changes on the next start. If `--epoch-seed` is omitted, the seed is 32 bytes of `0x11`. The topology must use that same seed.
+Stop it with Ctrl-C or SIGTERM. It prints a line of statistics on exit.
 
-Stop the process with `Ctrl-C` or `SIGTERM`.
+`nym-blind relay` runs the same program with the same options.
 
-## Keep the same address across restarts
+> Without options, the epoch seed is a fixed test value (`0x11` repeated) and the address changes at every start. Do not use this for anything but tests.
+
+## Running a real relay
+
+A real relay needs an address that stays the same:
 
 ```bash
 ./target/release/blind_relay \
   --identity persistent \
-  --storage-dir ./blind_relay_data
+  --storage-dir /var/lib/blind-relay \
+  --topology topology.json \
+  --trust-authority <authority 1> \
+  --trust-authority <authority 2> \
+  --trust-authority <authority 3> \
+  --min-threshold 2
 ```
 
-Persistent mode stores Nym keys, `gateway_registration.json`, and `blind_relay_id` in that directory. A later start with the same directory returns the same Nym address and `RelayId`. Channel state is still RAM-only, so connected peers must open channels again.
+With `--identity persistent`, the folder keeps:
 
-`--storage-dir` is valid only with `--identity persistent`. If persistent identity is set and the directory is omitted, the relay uses `blind_relay_data`.
+| File | Content |
+| --- | --- |
+| Nym client keys | The relay's Nym identity |
+| `gateway_registration.json` | The gateway, which is part of the address |
+| `blind_relay_id` | The `RelayId` |
 
-Give each persistent relay its own storage directory.
+Keep this folder private and back it up. If it is lost, the relay gets a new address and a new id, and every topology that lists it needs an update.
 
-## Load epoch settings from a topology
+The relay refuses to change identity by accident:
+
+| You ask for | Result |
+| --- | --- |
+| A `--relay-id` different from the stored one | Error, unless you add `--force-relay-id` |
+| A `--gateway` different from the stored one | Error, unless you add `--rotate-gateway`. The address changes |
+
+Keep the system clock correct. Proof-of-work challenges change every 60 seconds and are derived from the clock; the relay accepts the current, the previous and the next one.
+
+## Joining a topology
+
+All relays and peers must use the same epoch id and epoch seed. A topology, on the other hand, needs the address of each relay, which is known only once the relay has started. Therefore:
+
+1. Choose an epoch id and a random seed: `openssl rand -hex 32`.
+2. Start each relay with `--identity persistent --epoch-id <id> --epoch-seed <seed>` and note its `Topology` line.
+3. Create the topology with the **same** `--epoch-id` and `--epoch-seed`, and sign it. See the [CLI guide](../nym-blind-cli/cli.md#signed-topology).
+4. Distribute the file. From the next start, give the relay `--topology` instead of the epoch options.
+
+If you do not pass `--epoch-seed` to `sign-topology`, it makes up a random one. The relays would then reject every request.
+
+With a topology, the relay:
+
+- takes the epoch id, the seed and the proof-of-work settings from it,
+- rejects an `--epoch-id` or `--epoch-seed` that disagrees with it,
+- stops if it is listed there with a different address than the one it got. If it is not listed at all, it starts without a warning.
+
+> Always add `--trust-authority`. Without it, the relay checks the signatures only against the authorities named in the file itself, which proves nothing about who wrote it.
+
+`--unsigned-topology` reads the unsigned format. Use it for tests, or for files you already trust.
+
+## Changing epoch
+
+A relay can serve two epochs at the same time, so peers do not all have to switch at the same moment:
 
 ```bash
-./target/release/blind_relay --topology topology.json
-./target/release/blind_relay --unsigned-topology unsigned_topology.json
+./target/release/blind_relay ... \
+  --topology epoch-2.json \
+  --grace-topology epoch-1.json \
+  --grace-until "$(date -d '+1 day' +%s)"
 ```
 
-Both flags synchronize `epoch_id`, `epoch_seed`, and PoW parameters. `--topology` also verifies M-of-N signatures. Both paths check that this relay's live Nym address matches the listed entry when the `RelayId` is present.
+`--grace-until` is a Unix time. After it, the old epoch is refused. Without it, the old epoch is accepted for as long as the relay runs.
 
-During a cutover, add `--grace-topology` or `--grace-unsigned-topology`, and `--grace-until` if the previous epoch should expire.
+Instead of a file you can give `--grace-epoch-id` together with `--grace-epoch-seed`. The two epoch ids must differ.
 
-## JSON config
+## Options
 
-```bash
-./target/release/blind_relay --from-config relay_config.json
-```
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--from-config <file>` | | Read a [config file](#config-file) |
+| `--topology <file>` | | Signed topology |
+| `--unsigned-topology <file>` | | Unsigned topology; not together with `--topology` |
+| `--trust-authority <hex>` | | Authority key you trust; repeatable |
+| `--min-threshold <n>` | Threshold in the file | Smallest quorum to accept |
+| `--grace-topology <file>` | | Signed topology of the second epoch |
+| `--grace-unsigned-topology <file>` | | The same, unsigned |
+| `--grace-epoch-id <n>`, `--grace-epoch-seed <hex>` | | Second epoch without a file; give both |
+| `--grace-until <unix time>` | No end | When the second epoch ends |
+| `--epoch-id <n>` | 1 | Epoch without a topology |
+| `--epoch-seed <hex>` | `11…11` | Seed without a topology |
+| `--relay-id <hex>` | Random, or the stored one | Id of this relay |
+| `--force-relay-id` | | Replace the stored id |
+| `--identity ephemeral\|persistent` | `ephemeral` | Keep the Nym address or not |
+| `--storage-dir <dir>` | `blind_relay_data` | Folder for `persistent`; an error with `ephemeral` |
+| `--gateway <id>` | Automatic | Nym gateway |
+| `--rotate-gateway` | | Allow a stored gateway to change |
+| `--pow-base-bits <n>` | 8, or from the topology | Base difficulty |
+| `--max-channels <n>` | 4096 | Most channels at once |
+| `--nym-mode <mode>` | `nym-default` | See [Nym modes](../../nym-development_vs_nym_default.md) |
+| `-v`, `--verbose` | | More log output |
+
+`--surbs-per-frame` is accepted but has no effect on a relay; the setting matters only for peers.
+
+The log level is `warn`. `RUST_LOG` overrides it.
+
+## Config file
 
 ```json
 {
   "mode": "nym-default",
   "identity": "persistent",
-  "storage_dir": "blind_relay_data",
+  "storage_dir": "/var/lib/blind-relay",
+  "topology": "/etc/blind-relay/topology.json",
+  "trust_authorities": ["<64 hex>", "<64 hex>", "<64 hex>"],
+  "min_threshold": 2,
   "gateway": "",
-  "relay_id": "",
-  "epoch_id": 1,
-  "epoch_seed": "1111111111111111111111111111111111111111111111111111111111111111",
-  "pow_base_bits": 8,
-  "max_channels": 4096,
-  "surbs_per_frame": 1
+  "max_channels": 4096
 }
 ```
 
-- `mode` may also be written as `nym_mode`.
-- Empty `gateway`, `relay_id`, or `epoch_seed` means automatic or the built-in default.
-- Explicit CLI flags override the file.
-- A `mode` in the file wins over `NYM_MIXNET_MODE`. An explicit `--nym-mode` wins over the file.
-- Unknown JSON fields are rejected.
+```bash
+./target/release/blind_relay --from-config relay.json
+```
 
-## Useful flags
+- The keys are the option names with `_` instead of `-`. Two differ: `mode` (or `nym_mode`) and `trust_authorities`.
+- Options on the command line win over the file.
+- Unknown keys are errors, so a typing mistake does not go unnoticed.
+- An empty `gateway`, `relay_id` or `epoch_seed` means "not set".
+- The Nym mode is taken from `--nym-mode`, then the file, then `NYM_MIXNET_MODE`, then `nym-default`.
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--from-config` | none | Load settings from JSON |
-| `--topology` / `--unsigned-topology` | none | Synchronize epoch settings from a file |
-| `--grace-topology` / `--grace-unsigned-topology` | none | Accept the previous epoch during cutover |
-| `--grace-until` | none | Unix time after which the grace epoch is rejected |
-| `--trust-authority` / `--min-threshold` | manifest self-quorum | Pin signed-manifest authorities |
-| `--relay-id` | random, or stored id | Overlay `RelayId` |
-| `--force-relay-id` | off | Overwrite an existing `blind_relay_id` |
-| `--epoch-id` | `1`, or from topology | Epoch identifier |
-| `--epoch-seed` | 32 bytes of `0x11`, or from topology | Epoch seed |
-| `--pow-base-bits` | `8`, or from topology | Baseline PoW difficulty |
-| `--max-channels` | `4096` | RAM channel cap |
-| `--gateway` | Nym chooses | Preferred gateway base58 identity |
-| `--rotate-gateway` | off | Allow a persistent relay to change gateway |
-| `--identity` | `ephemeral` | `ephemeral` or `persistent` |
-| `--storage-dir` | `blind_relay_data` when persistent | Persistent key directory |
-| `--nym-mode` | `nym-default` | Mixnet client profile |
+## How it works
 
-`--gateway` takes a Nym gateway identity, not an IP address.
+The messages are defined in [`wire`](../wire/wire.md#relay-messages). In short:
 
-## Put relays into a topology
+### Channels
 
-Start four relays with the same epoch seed, wait for `READY`, then either:
+`OpenChannel` creates a channel under a token chosen by the peer, if the proof of work is good, the token is free and there is room. The attached SURBs become the channel's stock; the first one pays for the answer.
 
-1. Sign a manifest from the four `Topology` lines, or
-2. Write an unsigned JSON snapshot with the same epoch values and relay list, or
-3. Experimental, not usable on live mainnet yet: publish each `Announce` line on the matching Nym node and run `nym-blind discover-topology`.
+`ForwardCell` uses one SURB to pass one frame on. If the token is unknown or there is no SURB left, the frame is dropped and the sender is not told.
 
-An ephemeral relay needs a new topology entry after restart. A persistent relay can reuse the same address and `RelayId`.
+`ReplenishSurbs` adds SURBs and reports how many there are. For an unknown or expired token it reports 0. It also starts the lifetime of the channel again, with the length granted at opening. A channel in use therefore stays open, and an abandoned one expires.
 
-## Embed a relay
+Relays built before this renewal was added (January 2027) drop every channel after its first lifetime, which is 10 minutes by default. Peers cannot prevent that, so update such relays.
+
+`CloseChannel` closes early. It needs the secret whose commitment was given at opening, so nobody else can close the channel.
+
+### Introductions
+
+`OpenIntro` registers a listener under its blinded id. It needs proof of work and a signature with the blinded key. Repeating it replaces the SURBs and renews the lifetime.
+
+`DeliverIntro` uses one SURB of the listener to hand over an introduction. It needs no proof of work. The caller learns whether the message was delivered or the listener is offline.
+
+### Wake capsules
+
+`DepositWakeCapsule` stores a capsule for an offline peer, against proof of work. A second copy with the same id is not stored again. When a slot or the whole store is full, the oldest capsule makes room.
+
+`PollWakeCapsules` returns up to 8 capsules, oldest first, and deletes them. It needs a signature with the blinded key and a nonce not seen before. The signed timestamp is not compared with the clock.
+
+### Protection against overload
+
+- Proof of work starts at 8 bits. When more than half of the room is in use, it rises gradually to 20 bits.
+- A solution works once. Used solutions are remembered while their time window is valid.
+- Every table has a fixed maximum size.
+
+## Limits and defaults
+
+`RelayConfig::new`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `pow_bucket_secs` | 60 | How long a challenge is valid |
+| `channel_pow_policy` | 8 / 20 / 50 | Base bits, maximum bits, start of the rise in percent |
+| `wake_pow_policy` | 8 / 20 / 50 | The same for capsules |
+| `max_channels` | 1024 | Channels. The program and the builder use 4096 |
+| `max_intro_slots` | 1024 | Listeners |
+| `max_surbs_per_slot` | 256 | SURBs per channel or listener |
+| `max_channel_ttl` | 900 s | Longest lifetime of a channel or listener |
+| `max_wake_capsules_per_slot` | 8 | Capsules per peer |
+| `max_total_wake_capsules` | 512 | Capsules in total |
+| `max_wake_ttl` | 1800 s | Longest lifetime of a capsule |
+| `sweep_interval` | 10 s | How often expired entries are removed |
+| `poll_nonce_ttl` | 300 s | How long poll nonces are remembered |
+
+Peers ask for 600 seconds by default. A longer request is shortened to the maximum.
+
+## Statistics
+
+`RelayStats` contains only totals. It holds no token, id or address.
+
+| Group | Fields |
+| --- | --- |
+| Channels | `active_channels`, `channels_opened`, `channels_closed`, `channels_expired` |
+| Introductions | `active_intro_slots`, `intros_opened`, `intros_delivered`, `intros_offline` |
+| Frames | `cells_forwarded`, `cells_dropped_unknown_token`, `cells_dropped_no_surb`, `surbs_expired_on_forward` |
+| Capsules | `wake_store` |
+| Rejections | `pow_rejected_invalid`, `pow_rejected_replay`, `signatures_rejected`, `malformed_packets` |
+| Difficulty | `current_channel_difficulty`, `current_wake_difficulty` |
+
+## Using it from Rust
+
+On the real network, with the builder:
 
 ```rust,no_run
 use relay::BlindRelayNode;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let relay = BlindRelayNode::builder()
+async fn main() -> Result<(), mixnet_adapter::MixnetError> {
+    let node = BlindRelayNode::builder()
         .epoch_id(1)
+        .epoch_seed(core_crypto::EpochSeed::from_bytes([7u8; 32]))
+        .storage_dir(Some("blind_relay_data".into()))
         .build_and_start()
         .await?;
 
-    println!("RelayId : {}", relay.relay_id());
-    println!("Address : {}", relay.public_nym_address());
+    println!("{}={}", node.relay_id(), node.public_nym_address());
 
-    tokio::signal::ctrl_c().await?;
-    let _stats = relay.shutdown().await;
+    let stats = node.shutdown().await;
+    println!("forwarded {} cells", stats.cells_forwarded);
     Ok(())
 }
 ```
 
-The SDK exposes the same type as `nym_blind_sdk::BlindRelayNode`.
+If you leave out `epoch_seed`, the builder makes up a **random** one. The program uses the fixed test value instead. Read the seed in use with `epoch_seed()`.
 
-## Common problems
+For full control, pass a `RelayConfig` with `relay_config(...)`. For tests, run the service on any backend with `BlindRelay::spawn(config, endpoint)`; the [transport example](../transport/transport.md#example) does this on the loopback mixnet.
 
-| Symptom | What to check |
-|---|---|
-| `blind_relay` is missing | Build with `-p relay` from the repository root |
-| The relay never prints `READY` | The host needs outbound access to the live Nym mixnet |
-| Peers cannot use the relay | Topology `RelayId`, Nym address, `epoch_id`, and `epoch_seed` must match the running relay |
-| `--unsigned-topology` rejects the file | The JSON must contain `epoch_id`, `epoch_seed`, and `relays`. Signed-manifest fields are rejected. |
-| The Nym address changed after restart | The relay was ephemeral. Use `--identity persistent` and the same `--storage-dir`. |
-| `storage_dir requires identity 'persistent'` | `--storage-dir` was set while the identity was ephemeral |
+## Troubleshooting
+
+| Symptom | Cause and remedy |
+| --- | --- |
+| Peers time out although the relay says `READY` | Epoch id or seed differ between relay and topology. Compare `EpochSeed` in the output with the file |
+| Peers time out after a relay restart | The address changed. Use `--identity persistent` and update the topology |
+| `does not match signed topology address` | The relay got a different address than the one listed. Same remedy |
+| `already holds RelayId` | The folder belongs to another relay id. Use the right folder, or `--force-relay-id` |
+| `already pinned to gateway` | Keep the old gateway, or use `--rotate-gateway` and update the topology |
+| `storage_dir requires identity 'persistent'` | Add `--identity persistent` |
+| `unknown field` when reading a topology | A signed file was given to `--unsigned-topology` |
+| `pow_rejected_invalid` keeps growing | The clock of the relay or of the peers is wrong, or the seeds differ |
+
+## Tests
+
+```bash
+cargo test -p relay                    # offline
+cargo test -p relay -- --ignored       # needs the real Nym network
+```

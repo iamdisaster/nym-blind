@@ -1,214 +1,148 @@
-# nym-blind-transport
+# nym-blind
 
-Anonymous peer-to-peer streams and TCP tunnels over the live Nym mixnet. Two parties connect by Ed25519 `PeerId` and a shared relay topology. Neither side publishes its own Nym address, and neither side needs the other side's IP address.
+Encrypted connections between two peers over the [Nym](https://nym.com) mixnet, in which neither peer learns the other's IP or Nym address.
 
-The public library is `nym-blind-sdk`. The command-line tools are `nym-blind`, `blind_relay`, `keygen`, `sign_topology`, `merge_topology`, and `verify_topology`.
-
-## How a session moves
+You reach someone by their `PeerId`, which is a public key. Between the two of you stand **blind relays**: programs that pass fixed-size encrypted frames on without knowing who sends or receives them.
 
 ```text
-Peer A  →  Nym mixnet  →  blind relay  →  Nym mixnet / SURB  →  Peer B
+Peer A ──▶ Nym ──▶ blind relay ──▶ Nym ──▶ Peer B
 ```
 
-Peers learn relay addresses from an epoch topology. Both peers must load the same topology. A usable topology lists at least 4 relays.
+What you can do with it:
 
-There are two ways to load that topology:
+- send messages and files,
+- make a local TCP service reachable without opening a port, similar to an onion service,
+- build it into a Rust program as an ordinary Tokio stream,
+- run relays for others.
 
-- **Signed manifest** (`--topology`): M-of-N directory signatures. This is the production trust path.
-- **Unsigned snapshot** (`--unsigned-topology`): the same `epoch_id`, `epoch_seed`, and relay list, without signatures. Automated live discovery from Nym nodes (`nym-blind discover-topology`) is experimental and is not active on mainnet yet.
+## Contents
 
-## What you can do
+- [Status](#status)
+- [Requirements](#requirements)
+- [Build](#build)
+- [Quick start](#quick-start)
+- [Documentation](#documentation)
+- [Privacy: what it covers and what it does not](#privacy-what-it-covers-and-what-it-does-not)
+- [Development](#development)
+- [License](#license)
 
-- `nym-blind listen` and `nym-blind dial` move messages, files, or stdio between two `PeerId`s.
-- `nym-blind expose` publishes a local TCP service behind a `PeerId`.
-- `nym-blind forward` binds a local TCP port and carries those connections to a remote `PeerId`.
-- `nym-blind-sdk` embeds the same transport in another program.
-- `blind_relay` runs one RAM-only forwarding node.
+## Status
 
-`nym-default` is the mode for real use. `nym-development` is for a local multi-process test on one machine.
+Version 1.0.0. Before you rely on it, you should know:
+
+- There is no public set of relays. You run your own, or agree on one with others.
+- A connection can go silent without an error, for example when its relays are restarted. See [Known limits](crates/transport/transport.md#known-limits).
+- Finding relays automatically (`discover-topology`) is experimental and does not work on the live network yet.
+- It is slow. In our tests with `nym-default`, a small request through a tunnel took from 7 seconds to almost a minute. See [Nym modes](nym-development_vs_nym_default.md#what-it-means-for-the-connection).
 
 ## Requirements
 
-- Rust 1.81 or newer
-- Network access to the live Nym mixnet
+- Rust 1.81 or later
+- Internet access to the Nym network
+- `jq` for the quick start
+- At least 4 relays; 6 or more are better
 
 ## Build
 
-From the repository root:
-
 ```bash
+git clone https://github.com/iamdisaster/nym-blind.git
+cd nym-blind
 cargo build --release -p relay -p nym-blind-cli
 ```
 
-That produces:
+The first build takes several minutes. The programs are then in `target/release/`.
 
-```text
-./target/release/nym-blind
-./target/release/blind_relay
-./target/release/keygen
-./target/release/sign_topology
-./target/release/merge_topology
-./target/release/verify_topology
-```
+## Quick start
 
-## Quickstart with an unsigned topology
+Everything on one machine, over the real Nym network. This setup is for trying things out: all relays are yours, and the relay list is not signed.
 
-This local demo starts four relays, writes an unsigned topology, and echoes one message. Run the commands from the repository root.
-
-An unsigned file is not authenticated. Anyone who can replace it can change the relay list. Use this path for a local test. Both sides must load the same file: the same relays, the same `epoch_id`, and the same `epoch_seed`.
-
-Generate the two peer keys:
+**1. Start four relays.** The script waits until they are ready and writes `unsigned_topology.json`:
 
 ```bash
-mkdir -p keys
-./target/release/keygen --label anna --out keys/anna.key.json
-./target/release/keygen --label john --out keys/john.key.json
+NYM_MODE=nym-development ./scripts/setup_unsigned_topology.sh
 ```
 
-Start the four relays and write the unsigned topology with the existing script. The script uses `nym-default`, needs `jq`, waits for `READY`, writes `unsigned_topology.json`, and leaves the relays running.
+`nym-development` lowers the traffic of the relays, because several Nym clients on one connection can overload it.
+
+**2. Create a key for Anna and let her listen:**
 
 ```bash
-./scripts/setup_unsigned_topology.sh
+./target/release/nym-blind keygen --label anna --out anna.json
+./target/release/nym-blind listen --key anna.json --unsigned-topology unsigned_topology.json
 ```
 
-Start Anna:
+**3. In a second terminal, send her a message:**
 
 ```bash
-./target/release/nym-blind listen \
-  --key keys/anna.key.json \
-  --unsigned-topology unsigned_topology.json \
-  --recovery interactive \
-  --mode echo
-```
-
-In another terminal, dial Anna from John:
-
-```bash
-ANNA_PEER="$(./target/release/nym-blind pubkey --key keys/anna.key.json)"
-
 ./target/release/nym-blind dial \
-  --key keys/john.key.json \
+  --peer "$(./target/release/nym-blind pubkey --key anna.json)" \
   --unsigned-topology unsigned_topology.json \
-  --peer "$ANNA_PEER" \
-  --recovery interactive \
-  --message "Hello over live Nym blind relays." \
-  --verify-echo
+  --message "hello" --verify-echo
 ```
 
-Stop the relays with the `kill` line printed by the script, or with `pkill -x blind_relay`. The default relay identity is ephemeral, so a restart needs `./scripts/setup_unsigned_topology.sh` again and the new `unsigned_topology.json`.
+Anna sends back what she receives. `Echo BLAKE3 VERIFIED` means that it arrived unchanged.
 
-## Quickstart with a signed topology
+**4. Stop the relays** with the `kill` command that the script printed.
 
-This local demo starts four relays, signs a topology, and echoes one message. Run the commands from the repository root.
+What next:
 
-Generate authority and peer keys:
-
-```bash
-mkdir -p keys
-./target/release/keygen --label auth1 --out keys/auth1.key.json
-./target/release/keygen --label auth2 --out keys/auth2.key.json
-./target/release/keygen --label anna  --out keys/anna.key.json
-./target/release/keygen --label john  --out keys/john.key.json
-```
-
-Start four relays. On one computer, put the relays on `nym-development` so they do not saturate the local uplink. Keep the clients on `nym-default`.
-
-```bash
-EPOCH_SEED="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
-
-./target/release/blind_relay --nym-mode nym-development --epoch-id 1 --epoch-seed "$EPOCH_SEED" > relay1.log 2>&1 &
-./target/release/blind_relay --nym-mode nym-development --epoch-id 1 --epoch-seed "$EPOCH_SEED" > relay2.log 2>&1 &
-./target/release/blind_relay --nym-mode nym-development --epoch-id 1 --epoch-seed "$EPOCH_SEED" > relay3.log 2>&1 &
-./target/release/blind_relay --nym-mode nym-development --epoch-id 1 --epoch-seed "$EPOCH_SEED" > relay4.log 2>&1 &
-```
-
-Wait until each log contains a line that is exactly `READY`, then sign the topology:
-
-```bash
-./target/release/sign_topology \
-  --epoch-id 1 \
-  --epoch-seed "$EPOCH_SEED" \
-  --threshold-m 2 \
-  $(grep -h -- '--relay ' relay1.log relay2.log relay3.log relay4.log | awk '{print $3, $4}') \
-  --signer-key keys/auth1.key.json \
-  --signer-key keys/auth2.key.json \
-  --out live_topology.json
-```
-
-Pin the authority keys, then start Anna:
-
-```bash
-AUTH1="$(./target/release/nym-blind pubkey --key keys/auth1.key.json)"
-AUTH2="$(./target/release/nym-blind pubkey --key keys/auth2.key.json)"
-
-./target/release/nym-blind listen \
-  --key keys/anna.key.json \
-  --topology live_topology.json \
-  --trust-authority "$AUTH1" \
-  --trust-authority "$AUTH2" \
-  --min-threshold 2 \
-  --recovery interactive \
-  --mode echo
-```
-
-In another terminal, dial Anna from John:
-
-```bash
-AUTH1="$(./target/release/nym-blind pubkey --key keys/auth1.key.json)"
-AUTH2="$(./target/release/nym-blind pubkey --key keys/auth2.key.json)"
-ANNA_PEER="$(./target/release/nym-blind pubkey --key keys/anna.key.json)"
-
-./target/release/nym-blind dial \
-  --key keys/john.key.json \
-  --topology live_topology.json \
-  --trust-authority "$AUTH1" \
-  --trust-authority "$AUTH2" \
-  --min-threshold 2 \
-  --peer "$ANNA_PEER" \
-  --recovery interactive \
-  --message "Hello over live Nym blind relays." \
-  --verify-echo
-```
-
-Stop the relays with `pkill -x blind_relay`. The default relay identity is ephemeral, so a restart needs a newly signed topology.
-
-## Discover an unsigned topology
-
-> **Experimental / upcoming.** Live discovery from Nym nodes does not produce a usable mainnet topology yet. It relies on active Nym node operators publishing `nym-blind:` announcements in their `description.toml`, which is not yet adopted on the network. We hope to enable live community discovery in the future as operators opt in. Until then, use a signed manifest (`--topology`) or a manually shared unsigned snapshot (`--unsigned-topology`) with your own relays.
-
-A relay prints an `Announce` line after `READY`. Paste that line into the Nym node's `description.toml` `details`. After enough bonded, active, high-score nodes publish unique announcements, build the snapshot:
-
-```bash
-./target/release/nym-blind discover-topology --out unsigned_topology.json
-```
-
-Then load it:
-
-```bash
-./target/release/nym-blind listen \
-  --key keys/anna.key.json \
-  --unsigned-topology unsigned_topology.json \
-  --mode echo
-```
-
-Unsigned loading skips M-of-N signatures. Anyone who can replace the file can change the relay set.
-
-## Limits
-
-The mixnet hides the client IP from the other peer and from the relays. The Nym entry gateway still sees the client IP. A reused `PeerId` remains an identifier. Pin topology authorities before trusting a signed manifest. An unsigned file is not authenticated.
-
-This overlay carries a live session. A wake capsule can wait for a peer that comes back shortly. It does not store application messages for later delivery. Mixnet delay is measured in seconds.
+- [Tunnel a TCP service](crates/nym-blind-cli/cli.md#tunneling-tcp)
+- [Create a signed topology](crates/nym-blind-cli/cli.md#signed-topology) for real use
+- [Use it from Rust](crates/nym-blind-sdk/sdk.md#first-connection)
 
 ## Documentation
 
-| File | Read it for |
-|---|---|
-| [`nym-blind.md`](nym-blind.md) | How a session, topology, and discovery fit together |
-| [`crates/nym-blind-cli/cli.md`](crates/nym-blind-cli/cli.md) | CLI commands and operator recipes |
-| [`crates/relay/relay.md`](crates/relay/relay.md) | Running a blind relay |
-| [`crates/nym-blind-sdk/sdk.md`](crates/nym-blind-sdk/sdk.md) | Embedding the transport in Rust |
-| [`nym-development_vs_nym_default.md`](nym-development_vs_nym_default.md) | Mixnet mode differences |
+Start here:
+
+| Document | Content |
+| --- | --- |
+| [Architecture](nym-blind.md) | How the parts work together |
+| [CLI guide](crates/nym-blind-cli/cli.md) | All commands |
+| [Relay guide](crates/relay/relay.md) | Running a relay |
+| [SDK guide](crates/nym-blind-sdk/sdk.md) | Using it from Rust |
+| [Nym modes](nym-development_vs_nym_default.md) | `nym-default` and `nym-development` |
+
+Internals, one document per crate:
+
+| Crate | Content |
+| --- | --- |
+| [core-crypto](crates/core-crypto/core-crypto.md) | Keys, blinding, Noise, padding, proof of work |
+| [wire](crates/wire/wire.md) | Message formats and sizes |
+| [mixnet-adapter](crates/mixnet-adapter/mixnet-adapter.md) | Connection to Nym |
+| [relay](crates/relay/relay.md) | The blind relay |
+| [transport](crates/transport/transport.md) | Dialing, listening, streams, reliability |
+| [nym-blind-sdk](crates/nym-blind-sdk/sdk.md) | Public Rust API |
+| [nym-blind-cli](crates/nym-blind-cli/cli.md) | Command-line programs |
+
+## Privacy: what it covers and what it does not
+
+Covered:
+
+- The peers do not see each other's IP or Nym address. Neither do the relays.
+- Content is encrypted from peer to peer. Each connection confirms the `PeerId` of the other side.
+- Relays see frames of equal size, random tokens, and ids that change in every epoch.
+- With at least 4 relays, no single relay sees both directions of a connection.
+
+Not covered:
+
+- **Your Nym entry gateway sees your IP address**, as with any use of Nym.
+- **A `PeerId` is a permanent name.** Whoever knows yours can recognise you under it, and a relay that knows it can tell when you are listening.
+- **Relays run by the same operator can work together** and compare timing. Use relays from different operators.
+- **An unsigned topology is not protected.** Whoever can change the file can choose your relays. Use signed topologies with pinned authorities.
+- The other peer learns your `PeerId`. Use a new one for each contact if that matters.
+
+No independent security audit is documented in this repository.
+
+## Development
+
+```bash
+cargo test --workspace                     # offline
+cargo test --workspace -- --ignored        # needs the real Nym network
+cargo clippy --workspace --all-targets
+```
+
+`unsafe` code is forbidden in the whole workspace. Clippy rejects `unwrap` and `expect` outside of tests.
 
 ## License
 
-Licensed under either of Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT ([LICENSE-MIT](LICENSE-MIT)), at your option.
+[Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your choice.

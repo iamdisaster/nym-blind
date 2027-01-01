@@ -1,259 +1,339 @@
 # nym-blind CLI
 
-`nym-blind` is the command-line interface for nym-blind-transport. The same package also builds `keygen`, `sign_topology`, `merge_topology`, and `verify_topology`. The standalone relay binary is `blind_relay`.
+`nym-blind` is the command-line program of the project. It sends messages and files, tunnels TCP, runs relays, and creates keys and topologies.
 
-Start with the repository [`README.md`](../../README.md) for the first local session. This file is the command reference.
+## Contents
 
-## Build
+- [Building](#building)
+- [Commands](#commands)
+- [Keys](#keys)
+- [Unsigned topology](#unsigned-topology)
+- [Signed topology](#signed-topology)
+- [Sending messages and files](#sending-messages-and-files)
+- [Tunneling TCP](#tunneling-tcp)
+- [Connection options](#connection-options)
+- [Running a relay](#running-a-relay)
+- [Testing the network](#testing-the-network)
+- [Discovery](#discovery)
+- [Logs, environment and exit codes](#logs-environment-and-exit-codes)
+- [Troubleshooting](#troubleshooting)
+
+## Building
 
 ```bash
 cargo build --release -p relay -p nym-blind-cli
-./target/release/nym-blind --help
 ```
 
-`nym-blind-cli` sets `default-run = "nym-blind"`, so `cargo run -p nym-blind-cli -- <command>` runs the main binary.
+The programs are in `target/release/`:
 
-Global flags, accepted before or after a subcommand:
+| Program | Purpose |
+| --- | --- |
+| `nym-blind` | Everything below |
+| `blind_relay` | Only the relay, from the [`relay`](../relay/relay.md) crate |
+| `keygen`, `sign_topology`, `merge_topology`, `verify_topology` | The offline commands as separate programs, for machines that should hold nothing else |
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--nym-mode nym-default\|nym-development` | `nym-default` | Mixnet client profile. Overrides `NYM_MIXNET_MODE`. |
-| `-v`, `--verbose` | off | More logs. `RUST_LOG` overrides this. |
+The examples below assume that `target/release` is in your `PATH`:
+
+```bash
+export PATH="$PWD/target/release:$PATH"
+```
 
 ## Commands
 
-| Command | Purpose |
-|---|---|
-| `listen` | Accept incoming `BlindStream` connections |
-| `dial` | Connect to a remote `PeerId` |
-| `expose` | Publish a local TCP service behind a `PeerId` |
-| `forward` | Bind a local TCP port to a remote `PeerId` |
-| `relay` / `blind-relay` | Run a RAM-only blind relay |
-| `discover-topology` | Experimental: build an unsigned topology from Nyx and Nym announcements. Not usable on live mainnet yet. |
-| `announce-line` | Print the `nym-blind:` line for `description.toml` |
-| `keygen` / `pubkey` | Create a keyfile, or print its public `PeerId` |
-| `sign-topology` / `merge-topology` / `verify-topology` | Create, merge, and check a signed manifest |
-| `live-smoke` | In-process live mixnet echo test with 4 embedded relays |
+| Command | Needs the network | Purpose |
+| --- | --- | --- |
+| `listen` | Yes | Accept connections |
+| `dial` | Yes | Send a message or file |
+| `expose` | Yes | Make a local TCP service reachable |
+| `forward` | Yes | Open a local port to an exposed service |
+| `relay` (or `blind-relay`) | Yes | Run a relay |
+| `live-smoke` | Yes | Test everything at once |
+| `discover-topology` (or `discover`) | Yes | Find relays; experimental |
+| `keygen`, `pubkey` | No | Keys |
+| `sign-topology`, `merge-topology`, `verify-topology` | No | Signed topologies |
+| `announce-line` | No | Announcement line for a Nym node |
 
-Standalone binaries `keygen`, `sign_topology`, `merge_topology`, and `verify_topology` run the same offline tools.
+`nym-blind <command> --help` lists every option.
 
-## Topology flags
-
-`listen`, `dial`, `expose`, `forward`, and `relay` need exactly one primary topology:
-
-| Flag | Meaning |
-|---|---|
-| `--topology <FILE>` | Signed M-of-N manifest |
-| `--unsigned-topology <FILE>` | Unsigned JSON snapshot |
-| `--trust-authority <64-HEX>` | Pin a signed-manifest authority. Repeatable. |
-| `--min-threshold <M>` | Minimum signatures when authorities are pinned |
-| `--grace-topology <FILE>` | Previous signed epoch during cutover |
-| `--grace-unsigned-topology <FILE>` | Previous unsigned epoch during cutover |
-| `--grace-until <UNIX_SECS>` | Ignore the grace epoch after this time |
-
-Unsigned JSON:
-
-```json
-{
-  "epoch_id": 1,
-  "epoch_seed": "1111111111111111111111111111111111111111111111111111111111111111",
-  "relays": [
-    { "relay_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "address": "<nym-address>" }
-  ]
-}
-```
-
-Optional fields `pow_bucket_secs`, `initial_time_secs`, and `default_pow_bits` default to `60`, `0`, and `8`.
-
-## Discover an unsigned topology
-
-> **Experimental / upcoming.** Live discovery from Nym nodes does not produce a usable mainnet topology yet. It relies on active Nym node operators publishing `nym-blind:` announcements in their `description.toml`, which is not yet adopted on the network. We hope to enable live community discovery in the future as operators opt in. Until then, use a signed manifest (`--topology`) or a manually shared unsigned snapshot (`--unsigned-topology`) with your own relays.
-
-Operators paste one announcement into the Nym node's `description.toml` `details`:
-
-```text
-nym-blind:<64-hex-relay-id>=<nym-address>
-```
-
-A running relay prints that line as `Announce`. You can also generate it:
+## Keys
 
 ```bash
-./target/release/nym-blind announce-line \
-  --relay-id <64-HEX> \
-  --nym-address <identity.encryption@gateway>
+nym-blind keygen --label anna --out anna.json
+nym-blind pubkey --key anna.json
 ```
 
-Then discover:
+`pubkey` prints the 64-character `PeerId`. That is what you give to others. Peers and topology authorities use the same kind of key.
+
+- The file is created with mode `0600`. It is not encrypted; keep it secret.
+- `--out` **overwrites** an existing file without asking.
+- Without `--out`, the whole key, **including the secret**, is printed on the screen.
+
+## Unsigned topology
+
+For tests on one machine. The script starts four relays and writes `unsigned_topology.json`:
 
 ```bash
-./target/release/nym-blind discover-topology --out unsigned_topology.json
+./scripts/setup_unsigned_topology.sh
 ```
 
-If the grace window is active:
+It needs `jq` and the release build. On success, the relays keep running, and the script prints the `kill` command that stops them. Their logs are in `logs/`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OUT` | `unsigned_topology.json` | Output file |
+| `LOG_DIR` | `logs` | Logs |
+| `EPOCH_ID` | 1 | Epoch |
+| `EPOCH_SEED` | Random | Seed |
+| `NYM_MODE` | `nym-default` | Nym mode of the relays |
+| `READY_TIMEOUT` | 120 | Seconds to wait for the relays |
+
+Use the file with `--unsigned-topology`. Its [format](../transport/transport.md#unsigned-topology) is simple enough to write by hand.
+
+## Signed topology
+
+For real use. Several authorities each sign the same list of relays, and peers accept it only with enough signatures. This example uses 2 of 3.
+
+**1. Each authority creates a key** and passes on only its public part:
 
 ```bash
-./target/release/nym-blind discover-topology \
-  --out unsigned_topology.json \
-  --out-grace unsigned_topology_grace.json
+nym-blind keygen --label authority-1 --out authority-1.json
+nym-blind pubkey --key authority-1.json
 ```
 
-Discovery always prints a live summary, including when zero announcements survive:
-
-```text
-latest_height
-epoch_id
-boundary_height
-boundary_block_hash
-epoch_seed
-grace_epoch_active
-explorer_nodes_fetched
-skimmed_nodes_fetched
-active_high_score_nodes
-valid_announcements_found
-valid_blind_relays
-```
-
-If `valid_blind_relays` is 0, the command still prints that summary and then exits with an error.
-
-Defaults:
-
-| Flag | Default |
-|---|---|
-| `--nyx-rpc` | `https://rpc.nymtech.net` |
-| `--nym-api` | `https://validator.nymtech.net/api` |
-| `--node-status` | `https://mainnet-node-status-api.nymtech.cc` |
-| `--epoch-blocks` | `100000` |
-| `--grace-blocks` | `14400` |
-| `--min-performance` | `0.90` |
-| `--allow-inactive` | off; active-set roles are required |
-
-`--nyx-rpc`, `--nym-api`, and `--node-status` are repeatable.
-
-A node is kept only when it is bonded, has stake, is in the active set, meets the performance floor, and publishes exactly one valid announcement. Collision dropping runs after those filters, so an inactive or low-score copy of an honest announcement cannot knock the honest node out.
-
-Load the result with `--unsigned-topology`. During grace, also pass `--grace-unsigned-topology`.
-
-## listen and dial
+**2. All agree on an epoch seed, and the relays start with it.** See [Joining a topology](../relay/relay.md#joining-a-topology).
 
 ```bash
-nym-blind listen --topology live_topology.json --key keys/anna.key.json --mode echo
-nym-blind dial --topology live_topology.json --peer <ANNA_PEER_ID> --message "hello" --verify-echo
+SEED=$(openssl rand -hex 32)
+blind_relay --identity persistent --storage-dir relay-1 --epoch-id 1 --epoch-seed "$SEED"
 ```
 
-Useful `listen` flags:
+Each relay prints a line `--relay <id>=<address>`.
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--key` | ephemeral | Listener keyfile |
-| `--mode echo\|recv-file\|stdio` | `echo` | How to handle the stream |
-| `--output` | none | Required for `recv-file` |
-| `--max-connections` | `0` | `0` means run until stopped |
-| `--recovery` | `standard` | `standard`, `interactive`, or `cover-fec` |
-| `--profile` | `elastic-bulk` | `elastic-bulk` or `constant-rate` |
-
-Useful `dial` flags:
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `--peer` | required | Remote 64-hex `PeerId` |
-| `--message` / `--file` | stdin | Payload to send |
-| `--wait-reply` | off | Read the reply after half-close |
-| `--verify-echo` | off | Require a bit-exact reply |
-| `--enable-wake` | off | Deposit wake capsules if the peer is offline |
-
-SDK `dial()` enables wake fallback by default. The CLI leaves it off unless `--enable-wake` is set.
-
-## expose and forward
-
-Publish SSH on the remote host:
+**3. One person writes the draft:**
 
 ```bash
-nym-blind expose \
-  --target 127.0.0.1:22 \
-  --key keys/ssh_server.key.json \
-  --topology live_topology.json \
-  --recovery interactive
-```
-
-Bind a local port on the client:
-
-```bash
-nym-blind forward \
-  --peer <SSH_SERVER_PEER_ID> \
-  --bind 127.0.0.1:2222 \
-  --topology live_topology.json \
-  --recovery interactive \
-  --enable-wake
-```
-
-Then `ssh -p 2222 user@127.0.0.1`. `forward` dials once and multiplexes later TCP connections over that session.
-
-Defaults: `--max-sessions 16` on `expose`, `--max-streams 64` on both.
-
-## Signed topology tools
-
-```bash
-nym-blind keygen --label anna --out keys/anna.key.json
-nym-blind pubkey --key keys/anna.key.json
-
 nym-blind sign-topology \
-  --epoch-id 1 \
-  --epoch-seed <64-HEX> \
-  --threshold-m 2 \
-  --relay <RID1>=<ADDR1> \
-  --relay <RID2>=<ADDR2> \
-  --relay <RID3>=<ADDR3> \
-  --relay <RID4>=<ADDR4> \
-  --signer-key keys/auth1.key.json \
-  --signer-key keys/auth2.key.json \
-  --out live_topology.json
-
-nym-blind verify-topology --manifest live_topology.json \
-  --trust-authority <AUTH1> --trust-authority <AUTH2> --min-threshold 2
+  --epoch-id 1 --epoch-seed "$SEED" --threshold-m 2 \
+  --authority-pubkey <key 1> --authority-pubkey <key 2> --authority-pubkey <key 3> \
+  --relay <id 1>=<address 1> \
+  --relay <id 2>=<address 2> \
+  --relay <id 3>=<address 3> \
+  --relay <id 4>=<address 4> \
+  --out draft.json
 ```
 
-For a multi-operator ceremony, create a draft with `--authority-pubkey` and no `--signer-key`, let each operator sign `--in-manifest`, then merge:
+> Always pass `--epoch-seed`. Without it, the command makes up a random seed that the running relays do not know.
+
+**4. Each authority checks the draft and signs it:**
 
 ```bash
-nym-blind merge-topology --in op1.signed.json --in op2.signed.json --out live_topology.json
+nym-blind verify-topology --manifest draft.json --allow-partial
+nym-blind sign-topology --in-manifest draft.json --signer-key authority-1.json --out signed-1.json
 ```
 
-`merge-topology` only combines signatures that share one canonical topology body.
+Compare the relay list and the `Fingerprint` with the other authorities before you sign. With `--in-manifest`, options that would change the content are ignored.
 
-## Relay
+**5. Merge the signatures:**
 
 ```bash
-blind_relay --identity persistent --storage-dir ./blind_relay_data
-nym-blind relay --topology live_topology.json
+nym-blind merge-topology --in signed-1.json --in signed-2.json --out topology.json
 ```
 
-Relay flags and persistent storage are documented in [`../relay/relay.md`](../relay/relay.md).
+This fails if there are not enough signatures. `--allow-partial` permits an intermediate result.
 
-## live-smoke
+**6. Anyone can check the result:**
 
 ```bash
-nym-blind --nym-mode nym-development live-smoke --bytes 32768
+nym-blind verify-topology --manifest topology.json \
+  --trust-authority <key 1> --trust-authority <key 2> --trust-authority <key 3> \
+  --min-threshold 2
 ```
 
-This starts 4 embedded relays, signs a 2-of-3 manifest, and checks a BLAKE3 echo. It needs live Nym network access.
+```text
+Topology Manifest Inspection (topology.json):
+  Status         : VERIFIED (quorum met)
+  Fingerprint    : 3a2b60f917c67564…
+  Epoch          : 1
+  ...
+  Quorum         : 2/2 required (3 total authorities)
+```
 
-## Recovery and profile
+List **all** authorities named in the file with `--trust-authority`. One that you do not list makes the check fail.
 
-| Workload | Flags |
-|---|---|
-| SSH, HTTP, chat | `--recovery interactive` |
-| Bulk file transfer | `--recovery standard` |
-| Constant-rate cover tunnel | `--profile constant-rate --interval-ms 250 --recovery cover-fec` |
-| Local multi-process test | `--nym-mode nym-development` on the co-located processes |
+> Without `--trust-authority`, only the file's own authorities are checked. `VERIFIED` then means that the file is consistent, **not** that it comes from someone you trust. The same applies to `listen`, `dial`, `expose`, `forward` and `relay`.
 
-`--interval-ms` values below 25 are raised to 25.
+If one person holds all the keys, for example in a test, one command is enough: repeat `--signer-key`. If you leave out `--authority-pubkey`, the signing keys become the authorities.
 
-## Common errors
+## Sending messages and files
 
-| Message | What to check |
-|---|---|
-| `pass --topology ... or --unsigned-topology` | Client commands need exactly one primary topology |
-| `remote peer is offline across all epoch rendezvous nodes` | The listener is down, or the two sides loaded different topologies. `--enable-wake` waits for a peer that starts shortly after. |
-| `topology manifest error` | Pinned authorities or signature count do not match the file |
-| discovery prints counters, then `no usable relays` | Directory fetch worked, but no eligible node published a unique `nym-blind:` line. Live discovery is experimental and is not usable on mainnet yet. |
-| `--out-grace` outside the grace window | Omit `--out-grace`, or wait until Nyx is inside `grace_blocks` of the boundary |
+Anna listens:
+
+```bash
+nym-blind listen --key anna.json --unsigned-topology unsigned_topology.json
+```
+
+John sends, and checks that the same bytes come back:
+
+```bash
+nym-blind dial --peer <Anna's PeerId> --unsigned-topology unsigned_topology.json \
+  --message "hello" --verify-echo
+```
+
+What `listen` does with a connection:
+
+| `--mode` | Behavior |
+| --- | --- |
+| `echo` (default) | Reads everything, prints its hash, sends it back |
+| `recv-file` | Writes to the file given with `--output` |
+| `stdio` | Connects the terminal with the other side |
+
+- `--output` is required for `recv-file`, but this is noticed only when a connection arrives. **Every connection overwrites the same file.** For one file, add `--max-connections 1`.
+- `--max-connections n` ends the program after `n` connections. 0 means no limit.
+
+What `dial` sends: `--message`, or `--file`, or otherwise its standard input.
+
+- `--wait-reply` prints the answer.
+- `--verify-echo` also compares it with what was sent and fails if it differs.
+
+Sending a file:
+
+```bash
+nym-blind listen --key anna.json --unsigned-topology unsigned_topology.json \
+  --mode recv-file --output received.bin --max-connections 1
+
+nym-blind dial --peer <Anna's PeerId> --unsigned-topology unsigned_topology.json --file photo.jpg
+```
+
+Both sides print a BLAKE3 hash. Compare them.
+
+Without `--key`, the program uses a new identity each time. That suits `dial`. With `listen` and `expose`, others need a `PeerId` that stays the same, so use `--key`.
+
+## Tunneling TCP
+
+Similar to an onion service: a local service becomes reachable through a `PeerId`, without an open port and without revealing the address.
+
+On the machine with the service:
+
+```bash
+nym-blind expose --key service.json --unsigned-topology unsigned_topology.json \
+  --target 127.0.0.1:8080
+```
+
+On the other machine:
+
+```bash
+nym-blind forward --peer <service PeerId> --unsigned-topology unsigned_topology.json \
+  --bind 127.0.0.1:9090 --enable-wake
+curl http://127.0.0.1:9090/
+```
+
+| Option | Command | Default | Meaning |
+| --- | --- | --- | --- |
+| `--max-sessions` | `expose` | 16 | Clients at once; more are turned away |
+| `--max-streams` | Both | 64 | TCP connections per client |
+
+- The local port of `forward` opens only after the tunnel is up. Wait for the line `FORWARDING`. If the first attempt fails, the program ends.
+- All TCP connections share one tunnel.
+- If the tunnel **closes**, `forward` connects again by itself, after 2 to 30 seconds. Connections made meanwhile are refused.
+- **Anyone who knows the `PeerId` and has the topology can connect.** `expose` has no access list. The service itself must ask for a login if it needs one.
+- Do not bind `forward` to `0.0.0.0` unless the whole network should have access.
+
+> **A tunnel can go silent without being closed**, for example when its relays are restarted. `forward` does not notice this. Restart it. If it does not exit after Ctrl-C, end it with `kill -9`; on a silent tunnel it can wait forever. See [Known limits](../transport/transport.md#known-limits).
+
+## Connection options
+
+For `listen`, `dial`, `expose` and `forward`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--key <file>` | New identity | Key file |
+| `--topology <file>` | | Signed topology |
+| `--unsigned-topology <file>` | | Unsigned topology. Give exactly one of the two |
+| `--trust-authority <hex>` | | Authority you trust; repeatable |
+| `--min-threshold <n>` | Threshold in the file | Smallest quorum. No effect without `--trust-authority` |
+| `--grace-topology`, `--grace-unsigned-topology` | | Second epoch during a change |
+| `--grace-until <unix time>` | No end | When the second epoch ends |
+| `--profile elastic-bulk\|constant-rate` | `elastic-bulk` | Send when needed, or at a constant rate |
+| `--interval-ms <n>` | 250 | Interval of `constant-rate`; at least 25 |
+| `--recovery standard\|interactive\|constant-rate-cover-fec` | `standard` | See [Recovery profiles](../transport/transport.md#recovery-profiles) |
+| `--gateways <n>` | 2 | Nym clients in parallel |
+| `--gateway <id>` | Automatic | One Nym gateway for all of them |
+| `--surbs-per-frame <n>` | 1 | Leave at 1 |
+| `--nym-mode <mode>` | `nym-default` | See [Nym modes](../../nym-development_vs_nym_default.md) |
+
+Only for `dial` and `forward`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--enable-wake` | Off | Leave a message for an offline peer and wait up to 3 minutes for it |
+
+The traffic profile of a connection is chosen by the caller, that is by `dial` or `forward`.
+
+## Running a relay
+
+```bash
+nym-blind relay --help
+```
+
+It takes the same options as `blind_relay`. Everything about relays is in the [relay guide](../relay/relay.md).
+
+## Testing the network
+
+```bash
+nym-blind live-smoke
+```
+
+Starts four relays and two peers in one process, signs a topology, connects the peers over the real Nym network, sends 32 KiB back and forth and compares the hash. Use it to find out whether your machine and the Nym network work, before you look for errors in your own setup.
+
+Options: `--bytes` (32768), `--gateways` (2), `--surbs-per-frame` (1).
+
+## Discovery
+
+> **Experimental, and not usable on the live network yet**, because Nym nodes do not publish the announcements it needs.
+
+```bash
+nym-blind discover-topology --out unsigned_topology.json
+```
+
+It reads the epoch from the Nyx chain and the relays from the descriptions of Nym nodes. The summary goes to standard error, the topology to standard output or to `--out`. [How it works](../nym-blind-sdk/sdk.md#discovery).
+
+| Option | Default |
+| --- | --- |
+| `--nyx-rpc <url>` | `https://rpc.nymtech.net` |
+| `--nym-api <url>` | `https://validator.nymtech.net/api` |
+| `--node-status <url>` | `https://mainnet-node-status-api.nymtech.cc` |
+| `--epoch-blocks <n>` | 100000 |
+| `--grace-blocks <n>` | 14400 |
+| `--min-performance <0..1>` | 0.9 |
+| `--allow-inactive` | Off |
+| `--out <file>` | Standard output |
+| `--out-grace <file>` | None. Fails outside the grace period |
+
+The URL options can be repeated. The requests do **not** go through the mixnet, so the servers see your IP address.
+
+A node operator announces a relay with the line printed by:
+
+```bash
+nym-blind announce-line --relay-id <64 hex> --nym-address <address>
+```
+
+The command does not check the address. Discovery ignores lines with an invalid one.
+
+## Logs, environment and exit codes
+
+- Log messages are off except for warnings. `-v` shows more. `RUST_LOG` overrides both.
+- `NYM_MIXNET_MODE` sets the Nym mode. `--nym-mode` wins over it.
+- Exit code 0 means success. Errors print `error: …` and return 1. Wrong options return 2.
+
+## Troubleshooting
+
+| Symptom | Cause and remedy |
+| --- | --- |
+| `remote peer is offline at all rendezvous nodes` | The peer is not listening, or uses a different topology. With `--enable-wake`, `dial` waits for it |
+| `transport operation timed out` | Relays do not answer. Check that they are running, and that epoch id and seed match. Otherwise try again |
+| `insufficient valid signatures` | The manifest lacks signatures |
+| `manifest declares untrusted authority` | Add the missing `--trust-authority`, or do not use the file |
+| ``unknown field `version` `` | A signed file was given to `--unsigned-topology`. Use `--topology` |
+| A tunnel stops responding | Restart `forward`; see [Tunneling TCP](#tunneling-tcp) |
+| Everything is slow | Normal to a degree, above all in `nym-default`; see the [measurements](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection). For tests, try `--nym-mode nym-development` |
+| `forward` does not exit, or `Address already in use` | A `forward` with a silent tunnel is still running. End it with `kill -9` |

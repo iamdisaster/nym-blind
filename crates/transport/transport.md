@@ -1,0 +1,417 @@
+# transport
+
+The engine of nym-blind. It finds a peer without a directory lookup, connects to it through blind relays, and gives you an encrypted, reliable byte stream that survives loss and dead relays.
+
+Most applications should use the [SDK](../nym-blind-sdk/sdk.md), which wraps this crate. Use `transport` directly if you need your own mixnet backend or full control of the settings.
+
+## Contents
+
+- [Module map](#module-map)
+- [Example](#example)
+- [Topology](#topology)
+- [Signed manifest](#signed-manifest)
+- [Unsigned topology](#unsigned-topology)
+- [Opening receive paths](#opening-receive-paths)
+- [Listening](#listening)
+- [Dialing](#dialing)
+- [Wake capsules](#wake-capsules)
+- [Using a stream](#using-a-stream)
+- [Reliability](#reliability)
+- [Traffic profiles](#traffic-profiles)
+- [Recovery profiles](#recovery-profiles)
+- [SURB supply](#surb-supply)
+- [Relay rotation and failover](#relay-rotation-and-failover)
+- [Grace epoch](#grace-epoch)
+- [Known limits](#known-limits)
+- [Configuration reference](#configuration-reference)
+- [Statistics](#statistics)
+- [Errors](#errors)
+- [Tests](#tests)
+
+## Module map
+
+| Module | Provides |
+| --- | --- |
+| `endpoint` | `BlindEndpoint`, `BlindListener`: listen, dial, wake |
+| `session` | `BlindStream`, `BlindStreamHandle`, `SessionStats`, `ActiveRelaySnapshot` |
+| `topology` | `EpochTopology`, `RelayDescriptor` |
+| `manifest` | `SignedTopologyManifest` |
+| `unsigned` | `UnsignedTopologySnapshot` and its JSON helpers |
+| `config` | `TransportConfig`, `RecoveryProfile` |
+| `arq` | Send window, reorder buffer, RTT estimator |
+| `error` | `TransportError` |
+
+## Example
+
+Two peers and four relays in one process, on the loopback mixnet. It needs no network. The [`relay`](../relay/relay.md) crate supplies the relays.
+
+```rust
+use std::sync::Arc;
+
+use core_crypto::{EpochSeed, IdentityKeypair, RelayId};
+use mixnet_adapter::{LoopbackMixnet, MixnetBackend};
+use rand::rngs::OsRng;
+use relay::{BlindRelay, RelayConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use transport::{BlindEndpoint, EpochTopology, RelayDescriptor, TransportConfig};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mixnet = LoopbackMixnet::new();
+    let seed = EpochSeed::from_bytes([7u8; 32]);
+
+    let mut relays = Vec::new();
+    let mut handles = Vec::new();
+    for i in 1..=4u8 {
+        let relay_id = RelayId::from_bytes([i; 32]);
+        let endpoint = mixnet.spawn_relay_endpoint(relay_id).await?;
+        let handle = BlindRelay::spawn(RelayConfig::new(relay_id, 1, seed), endpoint);
+        relays.push(RelayDescriptor { relay_id, address: handle.relay_address() });
+        handles.push(handle);
+    }
+    let topology = EpochTopology::new(1, seed, relays)?;
+
+    let backend: Arc<dyn MixnetBackend> = Arc::new(mixnet);
+    let config = TransportConfig::default();
+    let bob_key = IdentityKeypair::generate(&mut OsRng);
+    let bob_id = bob_key.peer_id();
+    let bob = BlindEndpoint::new(bob_key, topology.clone(), backend.clone(), config.clone()).await?;
+    let alice_key = IdentityKeypair::generate(&mut OsRng);
+    let alice = BlindEndpoint::new(alice_key, topology, backend, config).await?;
+
+    let mut listener = bob.listen().await?;
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await.expect("accept");
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.expect("read");
+        received
+    });
+
+    let mut stream = alice.dial(bob_id).await?;
+    stream.write_all(b"hello").await?;
+    stream.shutdown().await?;
+    assert_eq!(server.await?, b"hello");
+    Ok(())
+}
+```
+
+## Topology
+
+`EpochTopology` is the list of relays for one epoch, together with the epoch id, the epoch seed and the proof-of-work settings. Both peers and all relays must use the same one. Nothing is fetched at run time.
+
+- **Rendezvous relays:** `rendezvous_nodes(peer_id, k)` returns the peer's blinded id and its `k` relays (3 by default). Caller and callee compute the same answer independently.
+- **Disjoint relays:** the relays a peer receives through and the relays it sends through must never overlap, otherwise one relay would see both directions. `select_disjoint_relays` and `verify_disjoint` enforce it.
+
+The number of relays matters:
+
+| Relays | Effect |
+| --- | --- |
+| 1–3 | Works, but the separation of the two directions is **not** guaranteed |
+| 4 | Full separation with 2 paths per direction. No spare relay |
+| 5 | One spare relay: enough to replace a failed relay, **not** for scheduled rotation |
+| 6 | Minimum for scheduled rotation; short pauses are possible |
+| 7 or more | Recommended with scheduled rotation |
+
+`EpochTopology::new` sorts relays by id, removes duplicates and uses 60-second proof-of-work buckets with 8 bits. `with_pow_params` changes these.
+
+## Signed manifest
+
+`SignedTopologyManifest` is a topology in JSON that M of N authorities have signed.
+
+```json
+{
+  "version": 1,
+  "epoch_id": 1,
+  "epoch_seed": "<64 hex>",
+  "initial_time_secs": 0,
+  "pow_bucket_secs": 60,
+  "default_pow_bits": 8,
+  "threshold_m": 2,
+  "authority_pubkeys": ["<64 hex>", "<64 hex>", "<64 hex>"],
+  "relays": [{ "relay_id": "<64 hex>", "address": "<nym address>" }],
+  "signatures": [{ "authority_pubkey": "<64 hex>", "signature": "<128 hex>" }]
+}
+```
+
+| Method | What it does |
+| --- | --- |
+| `new_unsigned` | Draft without signatures |
+| `sign_with` | Adds one signature, after checking those already present |
+| `create_and_sign` | Both steps with several keys |
+| `merge_signatures`, `merge_all` | Combine signatures on copies with the same body |
+| `canonical_fingerprint_hex` | Fingerprint for people to compare |
+| `verify_existing_signatures` | Checks what is present, without asking for a quorum |
+| `verify_and_into_topology` | Checks the quorum against the authorities **named in the file** |
+| `verify_with_trust_root` | Checks the quorum against authorities **you** supply |
+| `to_json_pretty`, `from_json` | JSON |
+
+> **Use `verify_with_trust_root` for any file you did not create.** `verify_and_into_topology` only proves that the file agrees with itself. An attacker can write a file with their own relays, name themselves as the authority and sign it.
+
+`verify_with_trust_root(trusted, min_threshold)` also rejects a manifest that names an authority outside your list, or whose own threshold is below `min_threshold`.
+
+## Unsigned topology
+
+`UnsignedTopologySnapshot` is the same information without authorities or signatures. Use it for tests, or when the file reaches you through a channel you already trust.
+
+```json
+{
+  "epoch_id": 1,
+  "epoch_seed": "<64 hex>",
+  "relays": [{ "relay_id": "<64 hex>", "address": "<nym address>" }],
+  "pow_bucket_secs": 60,
+  "initial_time_secs": 0,
+  "default_pow_bits": 8
+}
+```
+
+The last three fields are optional. Unknown fields are errors, so a signed manifest is never accepted here by mistake. Read with `load_unsigned_topology_json`, write with `unsigned_topology_to_json`.
+
+## Opening receive paths
+
+Before a peer can receive anything, it opens channels on relays of its choice (2 by default):
+
+1. Create a random token and a random close secret.
+2. Solve the proof of work of that relay.
+3. Send `OpenChannel` with the initial SURBs (24, plus 1 for the acknowledgement).
+4. Wait for the acknowledgement. If it does not arrive, try again through another gateway client. If the relay asks for more work, do more work.
+
+All paths open in parallel. If a chosen relay does not answer, another unused relay takes its place when there is one.
+
+## Listening
+
+`BlindEndpoint::listen` registers the peer on its rendezvous relays under its blinded id and returns a `BlindListener`. It succeeds if at least one relay accepts.
+
+`accept` returns the next connected stream. For every introduction the listener:
+
+1. Opens the Noise IK message and checks that the caller owns the `PeerId` it claims.
+2. Ignores repeats of the same session id. If the caller repeats the message because the answer was lost, it gets the same answer again.
+3. Opens its own receive paths on relays that the caller does not use to receive.
+4. Answers over all of the caller's paths.
+
+The caller's identity is available as `stream.remote_peer_id()`. The listener accepts every caller; deciding whom to serve is up to the application. The ALPN tag and the traffic profile come from the caller. The profile is used as requested, and the ALPN tag is not checked.
+
+The registration has a limited lifetime. The listener renews it when 40 % of `channel_ttl_secs` has passed (every 4 minutes by default), also when nobody calls. This ends when the `BlindListener` is dropped.
+
+Use one listener per endpoint at a time. A new call to `listen` takes over incoming introductions, and the previous listener receives no more.
+
+## Dialing
+
+`dial(peer_id)` uses the default traffic profile. `dial_with_profile(peer_id, profile, alpn)` sets it explicitly.
+
+1. Open receive paths.
+2. Compute the peer's rendezvous relays.
+3. Send the introduction to one of them, then to the next, until the peer answers.
+4. Check that the answer comes from the expected `PeerId` and that the two directions do not overlap.
+
+The result is a `BlindStream`, `PeerOffline` if every rendezvous relay says the peer is not there, or `Timeout` after `dial_timeout` (120 s).
+
+On the real network, dialing takes several seconds or more, because each step crosses the mixnet.
+
+## Wake capsules
+
+With `enable_wake_capsule_fallback` (on by default), dialing an offline peer leaves a sealed message for it:
+
+1. The caller deposits a `WakeCapsule` on all rendezvous relays and keeps its receive paths open.
+2. When the peer starts listening, it polls its rendezvous relays: first after about 2 seconds, then every `wake_poll_interval` (30 s).
+3. It opens the capsule and connects **back** to the caller.
+4. The caller's `dial` returns the stream as if the peer had been online.
+
+`dial` waits up to `wake_wait_timeout` (180 s). If nothing happens by then, it returns an error. The capsule remains on the relays until its TTL ends, but nobody is waiting for the answer any more.
+
+Any listening peer polls for capsules, whether or not it has the fallback enabled for its own calls.
+
+## Using a stream
+
+`BlindStream` implements Tokio's `AsyncRead` and `AsyncWrite`.
+
+- `write` copies into a buffer of 128 KiB and waits when it is full.
+- `flush` waits until the peer has **acknowledged** everything written. It is a round trip over the mixnet, so do not call it after every small write.
+- `shutdown` sends the end-of-stream mark and waits for its acknowledgement. The other direction stays open.
+- Dropping the stream sends what is left for a limited time (4 to 20 seconds), then closes the channels.
+
+`send_datagram` and `recv_datagram` carry messages of up to 1448 bytes that are encrypted like everything else but may be lost or arrive out of order. If the application does not read them fast enough, new ones are dropped.
+
+`handle()` returns a `BlindStreamHandle` that can be cloned and kept after the stream has been given to other code. It can read `stats()` and `active_relay_snapshot()`, change the traffic profile and start a rotation.
+
+## Reliability
+
+Nym delivers packets late and out of order, and sometimes not at all. The stream therefore works differently from TCP:
+
+- Every frame has a sequence number. The receiver reports what has arrived with a base number and a 128-bit map.
+- Reordering is normal here, so it never causes a retransmission. Only a timeout does.
+- The timeout is the smoothed round-trip time, plus four times its variation, plus 1.5 seconds. It starts at 18 s and stays between 4 and 45 s. Each retry waits 1.5 times longer.
+- Retransmitted frames give no round-trip samples.
+- A retransmission prefers a different relay from the one that failed.
+- The window starts at 8 frames, grows with each acknowledgement up to `max_in_flight`, and halves after a timeout. Its ceiling is 128 frames.
+
+## Traffic profiles
+
+| Profile | Behavior | Use |
+| --- | --- | --- |
+| `ElasticBulk` (default) | Sends whenever there is something to send | Files, tunnels, requests |
+| `ConstantRate { interval_ms }` | Exactly one frame per interval. If there is nothing to send, a dummy | Hiding when you are active |
+
+Dummies look like any other frame to the relays. They also consume SURBs, so they pause when few are left. During such a pause the rate is no longer constant.
+
+The caller chooses the profile. Each side can change its own sending profile later with `set_traffic_profile`.
+
+## Recovery profiles
+
+| Profile | What it adds | Use |
+| --- | --- | --- |
+| `Standard` (default) | Nothing beyond the above | General use |
+| `Interactive` | Sends a second copy over another relay when at most 2 frames are in flight or the stream ends; probes early for a lost last frame | Chat, SSH, short requests |
+| `ConstantRateCoverFec` | Turns idle dummies into parity over up to 6 frames, so a single loss is repaired without a retransmission; same early probe | `ConstantRate` only |
+
+Text names: `standard` (also `none`, `default`), `interactive`, `constant-rate-cover-fec` (also `cover-fec`).
+
+`Interactive` uses more SURBs and more traffic in exchange for fewer long waits. The parity frames of `ConstantRateCoverFec` take slots that would have been dummies, so they add no traffic.
+
+## SURB supply
+
+A peer receives only as long as its relays hold SURBs for it. The session estimates the stock on each path and sends more when:
+
+- the estimate drops to `surb_low_watermark` (20),
+- 12 frames have arrived since the last check,
+- the peer reports that it is running low,
+- or `surb_refresh_interval` (180 s) has passed.
+
+The relay's answer states how many SURBs it really holds, which corrects the estimate.
+
+Each refill also renews the lifetime of the channel on the relay. `surb_refresh_interval` must therefore stay well below `channel_ttl_secs`, otherwise an idle session loses its channels.
+
+## Relay rotation and failover
+
+Each peer manages its own receive paths. Replacing one takes four steps, and the old path keeps working until the new one is ready:
+
+```text
+open a channel on a new relay
+PathOffer  ──▶                     "send here as well"
+           ◀── PathReady           "done"
+PathDrain  ──▶                     "stop using the old one"
+           ◀── PathClosed          "done"
+close the old channel
+```
+
+| Trigger | When |
+| --- | --- |
+| `hop_scotch_interval` | At a fixed interval (off by default) |
+| `hop_scotch_frame_threshold` | After a number of frames (off by default) |
+| `trigger_rotation()` | On request |
+| Failover | The relay seems dead: 2 unanswered SURB deliveries, or the peer reports 2 rounds of timeouts on that path |
+
+One path is replaced at a time. The new relay must not be in use in either direction, so a spare relay is required. If both peers pick the same spare, the one with the larger `PeerId` gives way.
+
+If every path in one direction is dead, there is no path left to carry the repair messages, and the session cannot recover by itself.
+
+## Grace epoch
+
+When the relays change, peers do not all switch at the same moment. `BlindEndpoint::new_with_grace` takes the old topology (or the next one) in addition to the current one:
+
+- A listener registers in both epochs.
+- A caller tries: current epoch, grace epoch, wake capsule in the current epoch, wake capsule in the grace epoch.
+- After `grace_expires_at_unix_secs`, the grace epoch is no longer used.
+
+The two epoch ids must differ. Running sessions keep the topology they started with.
+
+## Known limits
+
+### A session can go silent without an error
+
+If a peer loses all its receive paths at once, for example because its relays were restarted, nothing can reach it any more, not even the messages that would repair the session. The stream does not report an error; reads simply wait. Put your own timeout on reads, and reconnect when it expires.
+
+### Other limits
+
+- A session belongs to one pair of peers and does not survive a restart of either process.
+- Sessions do not move to a new epoch. Reconnect with the new topology.
+- There is no rekeying during a session.
+
+## Configuration reference
+
+`TransportConfig::default()`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `rendezvous_k` | 3 | Rendezvous relays per peer |
+| `paths_per_direction` | 2 | Receive paths per peer |
+| `gateway_pool` | 2, round robin | See [mixnet-adapter](../mixnet-adapter/mixnet-adapter.md#gateway-pool) |
+| `default_profile` | `ElasticBulk` 64 / 20 | Profile used by `dial` |
+| `initial_surbs_per_path` | 24 | SURBs when opening a path |
+| `target_surbs_per_path` | 48 | Stock to aim for |
+| `surb_low_watermark` | 20 | Refill at or below this |
+| `surb_replenish_batch` | 20 | SURBs per refill |
+| `surb_refresh_interval` | 180 s | Refill at least this often; also renews the channel |
+| `dummy_credit_reserve` | 4 | Dummies pause at this many SURBs |
+| `intro_surbs_per_node` | 8 | SURBs per rendezvous slot |
+| `channel_ttl_secs` | 600 | Requested lifetime of channels and slots |
+| `max_in_flight` | 64 | Unacknowledged frames, at most 128 |
+| `max_recv_window` | 128 | Frames held for reordering |
+| `write_buffer_bytes` | 128 KiB | Write buffer |
+| `read_buffer_bytes` | 256 KiB | Read buffer |
+| `datagram_queue_capacity` | 64 | Datagrams waiting to be read |
+| `accept_queue_capacity` | 32 | Connections waiting for `accept` |
+| `initial_rto` | 18 s | First timeout |
+| `min_rto` | 4 s | Smallest timeout |
+| `max_rto` | 45 s | Largest timeout |
+| `jitter_floor` | 1.5 s | Constant part of the timeout |
+| `ack_every_n_frames` | 4 | Acknowledge at least every N frames |
+| `ack_delay` | 150 ms | Longest delay of an acknowledgement |
+| `control_retry_interval` | 10 s | Repeat unanswered relay requests |
+| `control_max_attempts` | 8 | Attempts per relay request |
+| `dial_timeout` | 120 s | Limit for a live dial |
+| `max_pow_iterations` | 5,000,000 | Limit for the proof-of-work search |
+| `session_tick_interval` | 50 ms | Internal timer |
+| `hop_scotch_interval` | `None` | Scheduled rotation |
+| `hop_scotch_frame_threshold` | `None` | Rotation by frame count |
+| `path_drain_duration` | 6 s | How long a replaced path stays open |
+| `dead_rx_replenish_threshold` | 2 | Unanswered refills before a relay counts as dead |
+| `dead_tx_rto_threshold` | 2 | Timeout rounds before a relay counts as dead |
+| `dead_relay_cooldown` | 120 s | How long a dead relay is avoided |
+| `enable_wake_capsule_fallback` | `true` | Leave a capsule for offline peers |
+| `wake_capsule_ttl_secs` | 600 | Requested lifetime of a capsule |
+| `wake_wait_timeout` | 180 s | How long `dial` waits for the peer to wake |
+| `wake_poll_interval` | 30 s | How often a listener polls |
+| `recovery_profile` | `Standard` | See [Recovery profiles](#recovery-profiles) |
+
+The timeouts are tuned for the real mixnet. On the loopback mixnet, shorten them if a test should react quickly to failures; `tests/dual_epoch_cutover.rs` shows a working set.
+
+## Statistics
+
+`stream.stats()` returns a `SessionStats` snapshot:
+
+| Group | Fields |
+| --- | --- |
+| Traffic | `frames_sent`, `frames_received`, `bytes_sent`, `bytes_received`, `datagrams_sent`, `datagrams_received` |
+| Reliability | `frames_retransmitted`, `control_acks_sent`, `srtt_ms`, `rto_ms` |
+| Cover traffic | `dummy_frames_sent`, `dummy_frames_received` |
+| SURBs | `surb_replenishments_sent`, `surb_replenish_acks_received` |
+| Relays | `hop_scotch_rotations_completed`, `failovers_completed`, `old_channels_closed`, `per_tx_relay_sent`, `per_rx_relay_received` |
+| Recovery | `hedged_dups_sent`, `hedged_dups_dropped`, `tlp_probes_sent`, `fec_parity_sent`, `fec_parity_from_cover_slots`, `fec_frames_recovered` |
+
+`ActiveRelaySnapshot` lists the relays in use: `tx_active`, `rx_active`, and `tx_all`, `rx_all`, which include paths that are being opened or retired.
+
+## Errors
+
+| `TransportError` | Meaning |
+| --- | --- |
+| `PeerOffline` | No rendezvous relay has a live slot for the peer |
+| `Timeout` | No answer in time; the text names the step |
+| `RelayRejected` | A relay refused, with its reason |
+| `InsufficientDisjointRelays` | Too few relays for separate directions |
+| `PathsNotDisjoint` | The peer offered relays we already receive through |
+| `UnknownRelay` | A relay that is not in the topology |
+| `InvalidTopology`, `InvalidTopologyOwned` | Bad topology |
+| `InvalidManifest` | Bad manifest or signatures |
+| `DatagramTooLarge` | More than 1448 bytes |
+| `Closed` | The session or listener has ended |
+| `Protocol` | The peer broke a protocol rule |
+| `Crypto`, `Wire`, `Mixnet` | Errors from the crates below |
+
+## Tests
+
+```bash
+cargo test -p transport                    # offline
+cargo test -p transport -- --ignored       # needs the real Nym network
+```
+
+`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.

@@ -1,76 +1,68 @@
-# nym-development vs nym-default
+# nym-default and nym-development
 
-Both modes use the live Nym mixnet. The mode changes local `nym-sdk` client settings. It does not switch to a mock network, and it does not turn mix hops off.
+Every program in this project connects to Nym in one of two modes. Both use the real Nym network. They differ only in the settings of the local Nym client.
 
-The default is `nym-default`. Use that mode for real traffic. `nym-development` is for a local test where several Nym clients share one machine.
+**In short:** use `nym-default`. Use `nym-development` only for tests, above all when several peers and relays run on one machine.
 
-## What stays the same
-
-Both modes:
-
-- connect to the live Nym mixnet with `nym-sdk` 4.0
-- route Sphinx packets through mix hops
-- send with anonymous SURB replies
-- keep the overlay path: peer, Nym, blind relay, SURB, peer
-- use the same epoch topology, `PeerId`, and `Noise_IK` session
-
-A client in one mode can talk to a peer or relay in the other mode. The mode is a local client setting. It is not written into the topology.
-
-## `nym-default`
-
-`nym-default` keeps the stock `nym-sdk` 4.0 `DebugConfig`.
-
-On that stock profile:
-
-- the main packet stream uses Poisson pacing
-- the average main-stream delay is 20 ms, about 50 packets per second
-- when no real packet is waiting, that stream sends cover traffic so the rate stays filled
-- loop cover traffic uses an average delay of 200 ms
-- mixnodes and gateways need a performance score of at least 50
-- acknowledgement wait addition is 1500 ms
-
-Blind relays in `nym-default` change only the reply-SURB storage thresholds needed for RAM-only reply handling.
-
-## `nym-development`
-
-`nym-development` still uses the live mixnet. It changes these local settings:
+## The difference
 
 | Setting | `nym-default` | `nym-development` |
-|---|---|---|
-| Main-stream Poisson pacing | on | off |
-| Idle main-stream cover | sent to keep the Poisson rate | not sent by that stream |
-| Real packet send | waits for the Poisson slot | sent as soon as it is ready |
-| Loop cover average delay | 200 ms | 2 s |
-| Minimum mixnode performance | 50 | 90 |
-| Minimum gateway performance | 50 | 90 |
-| Acknowledgement wait addition | 1500 ms | 2500 ms |
-| `forget_me` | off | on |
+| --- | --- | --- |
+| Sending of packets | At random intervals, 20 ms on average | As soon as they are ready |
+| When there is nothing to send | Cover packets fill the gaps | Nothing |
+| Additional cover traffic | Every 200 ms on average | Every 2 s on average |
+| Lowest performance of the Nym nodes used | 50 | 90 |
+| Extra wait for acknowledgements | 1.5 s | 2.5 s |
+| `forget_me` | Off | On |
+| Warning at start | No | Yes |
 
-The process logs a warning when this mode starts.
+`nym-default` uses the settings of `nym-sdk` 4.0 unchanged. A test in [`mixnet-adapter`](crates/mixnet-adapter/mixnet-adapter.md#tests) compares them with those of the library.
 
-## Why the development mode exists
+In both modes, relays also set their own thresholds for stored reply blocks. This has no influence on when packets are sent.
 
-Each stock `nym-default` client keeps a continuous main-stream packet rate. Four relays plus a listener and a dialer can fill a single home uplink. `nym-development` removes that constant main-stream rate so a co-located computer or CI run can finish. The packets still cross the live mixnet.
+## What it means for privacy
 
-## Anonymity difference
+With `nym-default`, a client sends a steady stream of about 50 packets per second, whether you are doing something or not. That makes it hard for your gateway, or for someone watching your connection, to tell when you are active.
 
-`nym-default` hides send bursts on the client by pacing packets and filling idle slots. `nym-development` sends real packets immediately and stops that idle fill on the main stream. An observer of the client gateway can see that difference in timing.
+With `nym-development`, packets leave when there is something to send. Both can then see when you are active and roughly how much you send.
 
-For anonymity measurements, keep the clients on `nym-default`. A local demo may put only the relays on `nym-development`. That mixed setup is a lab convenience.
+Unchanged in both modes:
 
-## How to select the mode
+- packets go through the same kind of route in the mixnet,
+- the content is encrypted,
+- relays and the other peer do not learn your address.
 
-The CLI default is `nym-default`. An explicit flag wins over the environment:
+## What it means for the connection
 
-```bash
-./target/release/nym-blind --nym-mode nym-default listen --topology live_topology.json --key keys/anna.key.json
-./target/release/blind_relay --nym-mode nym-development
-```
+The steady stream of `nym-default` costs bandwidth all the time, for every client. A relay is one client and a peer is two by default. Four relays and two peers on one machine are therefore eight clients, which can overload a home connection. Connections then become slow or fail.
 
-`NYM_MIXNET_MODE` accepts the same two values when the flag is omitted.
+Measured on 1 January 2027: a small HTTP request through an `expose`/`forward` tunnel on the real Nym network, with four relays and both peers on **one machine**. One run per row.
 
-A relay config file can set `"mode": "nym-default"` or `"mode": "nym-development"`. The file wins over `NYM_MIXNET_MODE`. An explicit `--nym-mode` wins over the file.
+| Relays | Peers | Requests | Median | Range | Failed |
+| --- | --- | --- | --- | --- | --- |
+| `nym-development` | `nym-development` | 13 | 1.4 s | 0.7–3.4 s | 0 |
+| `nym-development` | `nym-default` | 8 | 12 s | 7–50 s | 1, after 90 s |
+| `nym-default` | `nym-default` | 8 | 39 s | 37–54 s | 0 |
 
-In `nym-blind-sdk`, the builder default is `NymMixnetMode::NymDefault`.
+In the last row, the Nym clients reported overload all the time, so part of the delay comes from running everything on one machine. In the second row they hardly did, and it was still much slower than the first. Expect `nym-default` to be clearly slower, and measure your own setup before you rely on it.
 
-Accepted names are `nym-default` and `nym-development`. Parsing ignores surrounding space and letter case.
+For tests on one machine there are two options:
+
+- everything in `nym-development`, or
+- only the relays in `nym-development` and the peers in `nym-default`.
+
+The mode is a local matter. Peers and relays in different modes work together, and it does not appear in the topology.
+
+## Choosing the mode
+
+| Where | How |
+| --- | --- |
+| Command line | `--nym-mode nym-development` |
+| Environment | `NYM_MIXNET_MODE=nym-development` |
+| Relay config file | `"mode": "nym-development"` |
+| Script `setup_unsigned_topology.sh` | `NYM_MODE=nym-development` |
+| SDK | `.nym_mode(NymMixnetMode::NymDevelopment)` |
+
+The command line wins over the relay config file, and the file wins over the environment. Without any of them, the mode is `nym-default`. In the SDK, only the builder counts; the environment is not read.
+
+Write the names in lower case. Any other name is an error.

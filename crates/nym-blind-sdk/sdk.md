@@ -1,49 +1,77 @@
 # nym-blind-sdk
 
-`nym-blind-sdk` is the public Rust API for nym-blind-transport. It exposes authenticated streams, datagrams, multiplexed tunnels, embeddable relays, signed or unsigned topologies, and experimental deterministic discovery. Live discovery from Nym nodes is not usable on mainnet yet.
+The Rust API of nym-blind. You give it a key and a topology; it gives you encrypted streams to any `PeerId`, over the Nym mixnet, without either side revealing its address.
 
-CLI usage lives in [`../nym-blind-cli/cli.md`](../nym-blind-cli/cli.md). Architecture lives in [`../../nym-blind.md`](../../nym-blind.md).
+This is the crate applications should use. To use nym-blind without writing Rust, see the [CLI](../nym-blind-cli/cli.md).
 
-## Add the crate
+## Contents
 
-From a program built next to this workspace:
+- [Adding it to a project](#adding-it-to-a-project)
+- [First connection](#first-connection)
+- [Concepts](#concepts)
+- [BlindNode builder](#blindnode-builder)
+- [Identities and key files](#identities-and-key-files)
+- [Topologies and trust](#topologies-and-trust)
+- [Streams](#streams)
+- [Datagrams](#datagrams)
+- [Multiplexing](#multiplexing)
+- [Calling offline peers](#calling-offline-peers)
+- [Long-running applications](#long-running-applications)
+- [Tuning](#tuning)
+- [Running relays in your program](#running-relays-in-your-program)
+- [Discovery](#discovery)
+- [Errors](#errors)
+- [Examples](#examples)
+- [Tests](#tests)
+
+## Adding it to a project
+
+The crate is used from the repository:
 
 ```toml
 [dependencies]
-nym-blind-sdk = { path = "crates/nym-blind-sdk" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "signal", "time"] }
+nym-blind-sdk = { path = "../nym-blind/crates/nym-blind-sdk" }
+tokio = { version = "1", features = ["full"] }
 ```
 
-The crate re-exports `bytes::Bytes` as `nym_blind_sdk::Bytes`.
+It needs Rust 1.81 or later and a Tokio runtime. The first build compiles the whole of `nym-sdk` and takes several minutes.
 
-## First listener and dialer
+## First connection
 
-Listener:
+You need a topology with at least four running relays. The [project README](../../README.md#quick-start) shows how to start them on one machine.
+
+A server that returns what it receives:
 
 ```rust,no_run
-use nym_blind_sdk::{load_or_generate_keyfile, BlindNode, SdkError};
+use nym_blind_sdk::{load_or_generate_keyfile, parse_peer_id_hex, BlindNode, SdkError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
 async fn main() -> Result<(), SdkError> {
-    let key = load_or_generate_keyfile("anna.key.json", Some("anna"))?;
+    let authority = parse_peer_id_hex("<64 hex>")?;
     let node = BlindNode::builder()
-        .identity(key)
-        .topology_file("live_topology.json")
+        .identity(load_or_generate_keyfile("server.json", Some("server"))?)
+        .topology_file("topology.json")
+        .trust_authorities([authority])
         .build()
         .await?;
+    println!("my PeerId: {}", node.peer_id());
 
     let mut listener = node.listen().await?;
-    let mut stream = listener.accept().await?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await?;
-    stream.write_all(&buf).await?;
-    stream.shutdown().await?;
-    node.shutdown().await
+    loop {
+        let mut stream = listener.accept().await?;
+        println!("call from {}", stream.remote_peer_id());
+        tokio::spawn(async move {
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await?;
+            stream.write_all(&data).await?;
+            stream.shutdown().await
+        });
+    }
 }
 ```
 
-Dialer:
+A client:
 
 ```rust,no_run
 use nym_blind_sdk::{parse_peer_id_hex, BlindNode, SdkError};
@@ -51,193 +79,349 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
 async fn main() -> Result<(), SdkError> {
-    let anna = parse_peer_id_hex("<ANNA_64_HEX_PEER_ID>")?;
+    let authority = parse_peer_id_hex("<64 hex>")?;
+    let server = parse_peer_id_hex("<64 hex>")?;
     let node = BlindNode::builder()
-        .topology_file("live_topology.json")
+        .topology_file("topology.json")
+        .trust_authorities([authority])
         .build()
         .await?;
-    let mut stream = node.dial(anna).await?;
+
+    let mut stream = node.dial(server).await?;
     stream.write_all(b"hello").await?;
     stream.shutdown().await?;
-    let mut echoed = Vec::new();
-    stream.read_to_end(&mut echoed).await?;
+
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    println!("{}", String::from_utf8_lossy(&answer));
     node.shutdown().await
 }
 ```
 
-`BlindStream` implements `AsyncRead + AsyncWrite`. Call `stream.shutdown()` to half-close, then `node.shutdown()` so relays can drop RAM channel state.
+Everything crosses the mixnet twice, so expect to wait. Connecting can take a minute or more, and a small request several seconds to almost a minute. See the [measurements](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection).
 
-## Identity
+## Concepts
 
-A peer is a 64-hex Ed25519 `PeerId`. Keyfiles are JSON with `peer_id` and `secret_seed`, written with Unix `0600` permissions.
+| Term | Meaning |
+| --- | --- |
+| `PeerId` | A peer's public key, and the only address you need to reach it |
+| Topology | List of relays for one epoch. Both peers need the same one |
+| Blind relay | Passes frames on without knowing the peers |
+| Epoch | Period in which a topology is valid. Peers use different blinded ids in each epoch |
+| `BlindNode` | Your endpoint: listens and dials |
+| `BlindStream` | One connection to one peer |
 
-```rust,no_run
-use nym_blind_sdk::{load_or_generate_keyfile, parse_peer_id_hex, SdkError};
+The [architecture overview](../../nym-blind.md) explains how they work together.
 
-fn load() -> Result<(), SdkError> {
-    let identity = load_or_generate_keyfile("keys/service.key.json", Some("hidden-api"))?;
-    let _peer = parse_peer_id_hex(&identity.peer_id().to_string())?;
+## BlindNode builder
+
+`BlindNode::builder()` accepts:
+
+| Method | Default | Meaning |
+| --- | --- | --- |
+| `identity(keypair)` | | Use this key |
+| `identity_file(path)` | | Load the key from a file |
+| `ephemeral_identity()` | Yes | New key at every start |
+| `topology_file(path)` | | Signed manifest, verified by `build` |
+| `topology_manifest(manifest)` | | The same, already in memory |
+| `verified_topology(topology)` | | An `EpochTopology` you have checked yourself |
+| `unsigned_topology(topology)` | | The same as `verified_topology`, for code that says what it does |
+| `trust_authorities(keys)` | None | Authorities you trust |
+| `min_threshold(n)` | Threshold in the file | Smallest quorum. **Ignored without `trust_authorities`** |
+| `grace_topology(topology)` | None | Second epoch during a change |
+| `grace_expires_at_unix_secs(t)` | No end | When the second epoch ends |
+| `traffic_profile(profile)` | `ElasticBulk` | See [Tuning](#tuning) |
+| `recovery_profile(profile)` | `Standard` | See [Tuning](#tuning) |
+| `enable_wake_capsule(bool)` | `true` | See [Calling offline peers](#calling-offline-peers) |
+| `nym_mode(mode)` | `NymDefault` | See [Nym modes](../../nym-development_vs_nym_default.md) |
+| `gateways(n)` | 2 | Nym clients used in parallel |
+| `preferred_gateway(id)` | Automatic | Nym gateway for **all** clients of this node |
+| `surbs_per_frame(n)` | 1 | Leave at 1 unless you change the frame size |
+| `transport_config(config)` | | All transport settings; explicit builder calls override it |
+
+A topology is required. `build()` verifies it and connects to Nym.
+
+`BlindNode` then offers `peer_id`, `topology`, `nym_mode`, `recovery_profile`, `listen`, `dial`, `dial_with_profile`, `dial_mux` and `shutdown`. Call `shutdown` at the end, so that channels close on the relays and the Nym clients disconnect properly.
+
+## Identities and key files
+
+```json
+{
+  "label": "server",
+  "peer_id": "<64 hex, public>",
+  "secret_seed": "<64 hex, secret>"
+}
+```
+
+| Function | What it does |
+| --- | --- |
+| `load_or_generate_keyfile(path, label)` | Loads the key, or creates it if the file does not exist |
+| `load_keyfile(path)` | Loads it and checks that `peer_id` matches the secret |
+| `save_keyfile(path, keypair, label)` | Writes it. **Overwrites an existing file without asking** |
+| `KeyFile`, `write_keyfile_record` | The record itself |
+| `parse_peer_id_hex`, `parse_relay_id_hex` | Text to id |
+
+Files are created with mode `0600` on Unix. They are not encrypted. Whoever has the file can act as that peer.
+
+## Topologies and trust
+
+| You have | Use |
+| --- | --- |
+| A signed file from authorities you know | `topology_file` **and** `trust_authorities` |
+| A file you made yourself, or a test | `unsigned_topology` with `load_unsigned_topology_json` |
+
+> Without `trust_authorities`, a signed file is checked only against the authorities it names itself. Anyone can produce such a file, with their own relays in it.
+
+Helpers for signed manifests:
+
+| Function | What it does |
+| --- | --- |
+| `create_signed_manifest(epoch_id, seed, relays, m, authorities, signers)` | Creates and signs |
+| `relay_descriptor(relay_id, address)` | One entry of the list |
+| `verify_manifest(manifest, trusted, min_threshold)` | Checks, returns an `EpochTopology` |
+| `verify_manifest_file(path, trusted, min_threshold)` | The same from a file |
+| `merge_manifests`, `merge_manifest_files` | Combine signatures |
+| `load_manifest`, `save_manifest` | Read and write. **`load_manifest` verifies nothing** |
+
+```rust
+use nym_blind_sdk::{
+    create_signed_manifest, relay_descriptor, verify_manifest, EpochSeed, IdentityKeypair, RelayId,
+    SdkError,
+};
+
+fn main() -> Result<(), SdkError> {
+    let authorities: Vec<_> = (1..=3u8)
+        .map(|i| IdentityKeypair::from_secret_bytes([i; 32]))
+        .collect();
+    let public_keys: Vec<_> = authorities.iter().map(|a| a.peer_id()).collect();
+    let relays = (1..=4u8)
+        .map(|i| relay_descriptor(RelayId::from_bytes([i; 32]), format!("address-{i}")))
+        .collect();
+
+    // 2 of 3 authorities sign.
+    let manifest = create_signed_manifest(
+        1,
+        EpochSeed::from_bytes([7u8; 32]),
+        relays,
+        2,
+        &public_keys,
+        &[&authorities[0], &authorities[2]],
+    )?;
+
+    let topology = verify_manifest(&manifest, &public_keys, Some(2))?;
+    assert_eq!(topology.len(), 4);
     Ok(())
 }
 ```
 
-## Topology
+## Streams
 
-Exactly one primary topology is required:
+`BlindStream` is a normal Tokio stream (`AsyncRead + AsyncWrite`). It is reliable and ordered. What is different from TCP:
 
-| Builder method | Meaning |
-|---|---|
-| `.topology_file(path)` | Load and M-of-N verify a signed manifest |
-| `.topology_manifest(m)` | Verify an in-memory signed manifest |
-| `.verified_topology(t)` | Use an already verified `EpochTopology` |
-| `.unsigned_topology(t)` | Use an `EpochTopology` built without signatures |
+- `flush` and `shutdown` wait for the **peer's acknowledgement**, which takes a full round trip. Avoid `flush` after every small write.
+- `remote_peer_id()` tells you who is on the other side. It is already authenticated. A listener accepts everybody, so check it if you serve only some peers.
+- A connection that has gone silent does not return an error. Use `tokio::time::timeout` around reads.
 
-Pin authorities in production:
+`stream.handle()` gives a `BlindStreamHandle` that can be cloned, with `stats()`, `active_relay_snapshot()`, `trigger_rotation()` and `set_traffic_profile()`. Take it before you hand the stream to a multiplexer.
 
-```rust,ignore
-BlindNode::builder()
-    .topology_file("live_topology.json")
-    .trust_authorities(pinned_pubkeys)
-    .min_threshold(2)
-```
-
-If `trust_authorities` is empty, verification accepts the authority set written inside the manifest.
-
-Unsigned load:
+## Datagrams
 
 ```rust,no_run
-use nym_blind_sdk::{load_unsigned_topology_json, BlindNode, SdkError};
+use nym_blind_sdk::{BlindStream, Bytes};
 
-async fn start() -> Result<(), SdkError> {
-    let json = std::fs::read_to_string("unsigned_topology.json").map_err(SdkError::Io)?;
-    let topology = load_unsigned_topology_json(&json)?;
-    let node = BlindNode::builder().unsigned_topology(topology).build().await?;
-    node.shutdown().await
+async fn ping(stream: &BlindStream) -> Result<(), Box<dyn std::error::Error>> {
+    stream.send_datagram(Bytes::from_static(b"ping")).await?;
+    let reply = stream.recv_datagram().await?;
+    println!("{} bytes", reply.len());
+    Ok(())
 }
 ```
 
-During a cutover:
+At most 1448 bytes each. They are encrypted, but may be lost or arrive out of order.
 
-```rust,ignore
-BlindNode::builder()
-    .unsigned_topology(primary)
-    .grace_topology(previous)
-    .grace_expires_at_unix_secs(grace_until)
+## Multiplexing
+
+Opening a connection is slow, so do it once and run many independent streams over it. Each `MuxStream` is again a normal Tokio stream.
+
+- Client: `node.dial_mux(peer, MuxConfig::default())`, then `session.open_stream()`.
+- Server: `listener.accept_mux(config)` returns `(peer_id, relays, session, acceptor)`, then `acceptor.accept()`.
+
+The multiplexer runs over any Tokio stream, so it can be tried without a network:
+
+```rust
+use nym_blind_sdk::mux::{MuxConfig, MuxSession};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let client = MuxSession::spawn_client(a, MuxConfig::default());
+    let (_server, mut acceptor) = MuxSession::spawn_server(b, MuxConfig::default());
+
+    tokio::spawn(async move {
+        while let Some(mut stream) = acceptor.accept().await {
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                stream.read_to_end(&mut data).await?;
+                stream.write_all(&data).await?;
+                stream.shutdown().await
+            });
+        }
+    });
+
+    let mut stream = client.open_stream().await?;
+    stream.write_all(b"one of many").await?;
+    stream.shutdown().await?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    assert_eq!(answer, b"one of many");
+    client.go_away().await;
+    Ok(())
+}
 ```
 
-The grace `epoch_id` must differ from the primary epoch.
+| Setting or limit | Value |
+| --- | --- |
+| `max_concurrent_streams` | 64. `open_stream` returns `WouldBlock` above it; streams the peer opens are refused |
+| `max_frame_payload` | 16 KiB. **Must be the same on both sides** |
+| Window per stream | 64 KiB |
+| Streams waiting for `accept` | 32 |
+
+Good to know:
+
+- `go_away` closes the session **at once**, including streams still open. Finish them first.
+- When the session ends, open streams read as finished, not as failed. If you must know that the data is complete, put a length or an end marker in your protocol.
+- `dial_mux` gives a client that only opens streams. If the server should open some too, use `MuxSession::spawn` with `MuxRole::Client` and keep the acceptor.
+- A stream that is not read, and that receives many small pieces, can hold up the others. Keep reading all of them.
+- `proxy_tcp_and_mux(tcp, mux)` connects a TCP socket to a stream and returns the bytes sent and received.
+
+## Calling offline peers
+
+With `enable_wake_capsule(true)`, the default, `dial` leaves an encrypted message on the relays when the peer is offline. When the peer starts listening, it finds the message and calls back. `dial` then returns as usual.
+
+`dial` waits up to 3 minutes for this. If you would rather know at once that the peer is offline, disable it; you then get `SdkError::PeerOffline`.
+
+## Long-running applications
+
+Connections and listeners stay open as long as both programs run. The SDK renews them on the relays by itself.
+
+A connection can still go silent, for example when its relays are restarted, and **no error is reported** in that case. Put a timeout on your reads and dial again when it expires:
+
+```rust,no_run
+use std::time::Duration;
+
+use nym_blind_sdk::{BlindNode, BlindStream, PeerId, SdkError};
+use tokio::io::AsyncReadExt;
+
+async fn read_or_reconnect(
+    node: &BlindNode,
+    peer: PeerId,
+    stream: &mut BlindStream,
+    buffer: &mut [u8],
+) -> Result<usize, SdkError> {
+    match tokio::time::timeout(Duration::from_secs(120), stream.read(buffer)).await {
+        Ok(read) => Ok(read?),
+        Err(_) => {
+            *stream = node.dial(peer).await?;
+            Ok(0)
+        }
+    }
+}
+```
+
+After reconnecting, the stream is new. What had been sent but not answered must be sent again by your application.
+
+To change relays during a long connection, set `hop_scotch_interval` in the `transport_config`. This needs a topology with at least 6 relays, better 7 or more. Each side replaces only its own receive paths, so set it on **both** peers. See [Relay rotation](../transport/transport.md#relay-rotation-and-failover).
+
+## Tuning
+
+| You want | Use |
+| --- | --- |
+| Large transfers, general use | Defaults |
+| Short waits for chat, SSH or small requests | `RecoveryProfile::Interactive` |
+| To hide when you are active | `TrafficProfile::ConstantRate { interval_ms: 250 }` |
+| The same with better loss repair | Also `RecoveryProfile::ConstantRateCoverFec` |
+| Faster tests | `NymMixnetMode::NymDevelopment`; weaker privacy |
+
+With `ConstantRate` at 250 ms, throughput is at most 4 frames per second, or about 5.6 KiB/s in each direction.
+
+For everything else there is `transport_config`. The fields are listed in the [configuration reference](../transport/transport.md#configuration-reference).
+
+## Running relays in your program
+
+`BlindRelayNode::builder()` starts a relay inside your process. The example `embedded_network` starts four, signs a topology and connects two peers through them. See the [relay documentation](../relay/relay.md#using-it-from-rust).
+
+Relays that all run on your machine do not protect you from yourself as their operator. They are for tests and for contributing relays to a network.
 
 ## Discovery
 
-> **Experimental / upcoming.** Live discovery from Nym nodes does not produce a usable mainnet topology yet. It relies on active Nym node operators publishing `nym-blind:` announcements in their `description.toml`, which is not yet adopted on the network. We hope to enable live community discovery in the future as operators opt in. Until then, load a signed manifest or a manually shared unsigned snapshot.
+> **Experimental, and not usable on the live network yet.** It relies on Nym node operators publishing an announcement, which they do not do at this point.
+
+The idea: every peer computes the same topology from public data, without authorities.
+
+1. **Epoch:** taken from the height of the Nyx chain. An epoch lasts 100,000 blocks. Its seed comes from the hash of its first block. If you configure several RPC servers, they must agree.
+2. **Relays:** Nym nodes whose description contains a line `nym-blind:<relay id>=<nym address>`. Nodes must be bonded, have stake, belong to the active set and have a performance of at least 0.90. Each node counts once. Ids or addresses that appear twice are dropped.
+3. **Grace:** for 14,400 blocks after a change, the previous epoch is returned as well.
 
 ```rust,no_run
-use nym_blind_sdk::{discover_unsigned_topology_report, DiscoveryConfig, SdkError};
+use nym_blind_sdk::{discover_unsigned_topology, BlindNode, DiscoveryConfig, SdkError};
 
-async fn discover() -> Result<(), SdkError> {
-    let report = discover_unsigned_topology_report(&DiscoveryConfig::default()).await?;
-    println!(
-        "epoch={} active={} announcements={} relays={}",
-        report.metadata.epoch_id,
-        report.metadata.active_high_score_nodes,
-        report.metadata.valid_announcements_found,
-        report.metadata.valid_blind_relays
-    );
-    if let Some(discovered) = report.discovered {
-        let _primary = discovered.primary;
-        let _grace = discovered.grace;
+async fn discover() -> Result<BlindNode, SdkError> {
+    let found = discover_unsigned_topology(&DiscoveryConfig::default()).await?;
+    let mut builder = BlindNode::builder().unsigned_topology(found.primary);
+    if let Some(grace) = found.grace {
+        builder = builder.grace_topology(grace);
     }
-    Ok(())
+    builder.build().await
 }
 ```
 
-`discover_unsigned_topology` returns `SdkError::Discovery` when no relays survive. `discover_unsigned_topology_report` still returns the live counters in that case.
+`discover_unsigned_topology_report` also returns the counters of each step when no relay is left, which helps to find out why. `format_announce_line` and `parse_nym_blind_announcement` handle the announcement line. The functions ending in `_with` take your own HTTP client.
 
-`format_announce_line(relay_id, nym_address)` prints the `nym-blind:` line an operator pastes into `description.toml`.
-
-## BlindNodeBuilder
-
-| Method | Default | Meaning |
-|---|---|---|
-| `.ephemeral_identity()` | default | Fresh in-RAM identity |
-| `.identity(kp)` / `.identity_file(path)` | | Explicit identity |
-| `.nym_mode(mode)` | `NymDefault` | Mixnet client profile |
-| `.traffic_profile(p)` | `ElasticBulk` | `ElasticBulk` or `ConstantRate` |
-| `.recovery_profile(r)` | `Standard` | `Standard`, `Interactive`, or `ConstantRateCoverFec` |
-| `.enable_wake_capsule(b)` | `true` | Deposit wake capsules when the peer is offline |
-| `.gateways(n)` | `2` | Concurrent Nym gateway clients |
-| `.grace_topology(t)` | none | Previous epoch during cutover |
-| `.transport_config(cfg)` | `TransportConfig::default()` | ARQ, Hop-Scotch, and buffer tuning |
-
-Use `RecoveryProfile::Interactive` for SSH, chat, and RPC. Use `RecoveryProfile::ConstantRateCoverFec` with `TrafficProfile::ConstantRate`.
-
-Scheduled Hop-Scotch rotation is off until `TransportConfig::hop_scotch_interval` or `hop_scotch_frame_threshold` is set. Rotation needs a spare relay outside the current Tx and Rx sets.
-
-## Streams, datagrams, and mux
-
-- `node.listen()` registers intro slots and returns a `BlindListener`.
-- `listener.accept()` yields a `BlindStream`.
-- `node.dial(peer)` opens a disjoint session. With wake fallback enabled, an offline peer can come back and complete the handshake.
-- `stream.send_datagram` / `recv_datagram` carry unordered payloads up to 1448 bytes.
-- `node.dial_mux` and `listener.accept_mux` open a `MuxSession` so later TCP or RPC streams reuse one handshake.
-
-`nym_blind_sdk::mux::proxy_tcp_and_mux` copies bytes between a `TcpStream` and a `MuxStream`.
-
-## Embed a relay
-
-```rust,no_run
-use nym_blind_sdk::{BlindRelayNode, EpochSeed, SdkError};
-
-#[tokio::main]
-async fn main() -> Result<(), SdkError> {
-    let relay = BlindRelayNode::builder()
-        .epoch_id(1)
-        .epoch_seed(EpochSeed::from_bytes([0x11; 32]))
-        .build_and_start()
-        .await?;
-    println!("{} {}", relay.relay_id(), relay.public_nym_address());
-    tokio::signal::ctrl_c().await.ok();
-    let _ = relay.shutdown().await;
-    Ok(())
-}
-```
-
-`.storage_dir(dir)` keeps the same Nym address and `RelayId` across restarts.
+Requests go directly to the public Nym and Nyx servers, **not** through the mixnet. Those servers see your IP address. You also trust them: a wrong answer leads to a wrong topology.
 
 ## Errors
 
-| Variant | Meaning |
-|---|---|
-| `Config` | Missing topology, bad hex id, or identical grace epoch |
-| `Keyfile` | Missing, unreadable, or invalid identity file |
-| `Manifest` | Signed topology parse or quorum failure |
-| `Discovery` | Nyx, directory, or empty announcement set. Live mainnet currently has no adopted `nym-blind:` announcements. |
-| `PeerOffline` | Peer missing on all HRW relays and wake fallback is disabled |
-| `Timeout` | Handshake, relay control, or wake wait expired |
-| `Mixnet` | Nym bootstrap or gateway failure |
-| `Transport` / `Mux` / `Io` / `Crypto` | Session, multiplexer, OS, or cryptographic failure |
+| `SdkError` | Meaning |
+| --- | --- |
+| `Config` | A setting is missing or contradictory |
+| `Keyfile` | The key file cannot be read, or is invalid |
+| `Manifest` | The topology is invalid or not sufficiently signed |
+| `PeerOffline` | The peer is not listening |
+| `Timeout` | No answer in time. Trying again may help |
+| `Mixnet` | The connection to Nym failed |
+| `Transport` | The protocol or the relays reported an error |
+| `Discovery` | Discovery failed or found nothing |
+| `Crypto`, `Mux`, `Io` | Errors of the layers below |
 
 ## Examples
 
 ```bash
-cargo build -p nym-blind-sdk --examples
+cargo run -p nym-blind-sdk --example <name> -- <arguments>
 ```
 
-| Example | Needs live Nym? |
-|---|---|
-| `multi_party_topology_ceremony` | no |
-| `echo_server`, `echo_client` | yes, plus a topology file |
-| `embedded_network` | yes |
-| `mux_streams`, `full_duplex_rpc`, `tcp_tunnel` | yes |
-| `offline_wake_handoff` | yes |
-| `hop_scotch_rotation` | yes, at least 5 relays |
-| `constant_rate_cover_fec`, `bench_ab` | yes |
+All of them except `multi_party_topology_ceremony` use the **real Nym network**. Topology files here are signed manifests.
 
-## Production checklist
+| Example | Arguments | Shows |
+| --- | --- | --- |
+| `embedded_network` | `[nym-default\|nym-development]` | Everything in one process: 4 relays, 2 peers. **Start here** |
+| `echo_server` | `<topology> [key]` | Listening |
+| `echo_client` | `<topology> <peer>` | Dialing |
+| `mux_streams` | `listen <topology> [key]` or `dial <topology> <peer>` | Several streams over one connection |
+| `tcp_tunnel` | `expose <topology> <target> [key]`, `forward <topology> <peer> <bind>` or `self-test [topology]` | TCP through nym-blind |
+| `offline_wake_handoff` | `[topology]` | Calling a peer that is offline |
+| `full_duplex_rpc` | `[topology]` | Requests in both directions |
+| `constant_rate_cover_fec` | `[topology]` | Constant rate with parity frames |
+| `hop_scotch_rotation` | `[topology]` | Changing relays during a transfer. Starts 6 relays |
+| `multi_party_topology_ceremony` | | 3 of 5 authorities sign. Offline |
+| `bench_ab` | `--help` | Compares settings; runs long |
 
-1. Use `NymMixnetMode::NymDefault`.
-2. Prefer a signed topology and pin `.trust_authorities(...)`.
-3. List at least 4 relays, preferably 6 or more.
-4. Match the recovery profile to the workload.
-5. Reuse one `MuxSession` for many TCP or RPC streams.
-6. Call `stream.shutdown()` and `node.shutdown()` on exit.
+Where `[topology]` is left out, the example starts its own relays in `nym-development` mode.
+
+## Tests
+
+```bash
+cargo test -p nym-blind-sdk
+```
+
+They run offline.
