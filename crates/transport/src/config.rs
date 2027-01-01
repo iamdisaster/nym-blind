@@ -188,6 +188,9 @@ pub struct TransportConfig {
     pub dead_tx_rto_threshold: u32,
     /// Cooldown duration before a suspected-dead relay is eligible for selection again.
     pub dead_relay_cooldown: Duration,
+    /// How long a session waits for any frame from a peer that owes it an answer before it
+    /// fails with an error. Idle sessions never time out. Keep this well above `max_rto`.
+    pub peer_silence_timeout: Duration,
 
     // --- Phase 4: Dual-Mode WakeCapsule Handoff ---
     /// When `true`, `dial()` automatically deposits an encrypted `WakeCapsule` across
@@ -258,6 +261,9 @@ impl Default for TransportConfig {
             dead_rx_replenish_threshold: 2,
             dead_tx_rto_threshold: 2,
             dead_relay_cooldown: Duration::from_secs(120),
+            // Four full `max_rto` rounds, about three times the slowest answer measured on
+            // live Nym (62 s, on a saturated line).
+            peer_silence_timeout: Duration::from_secs(180),
 
             // Dual-mode WakeCapsule defaults for live Nym:
             enable_wake_capsule_fallback: true,

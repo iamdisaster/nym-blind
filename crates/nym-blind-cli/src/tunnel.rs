@@ -242,10 +242,12 @@ pub async fn cmd_expose(args: ExposeArgs, nym_mode: NymMixnetMode) -> Result<(),
     let mut active_sessions: Vec<MuxSession> = Vec::new();
     let mut session_tasks = tokio::task::JoinSet::new();
     let mut conn_seq = 0u64;
+    let shutdown = crate::cli_util::wait_shutdown_signal();
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
-            _ = crate::cli_util::wait_shutdown_signal() => {
+            _ = &mut shutdown => {
                 println!("Shutdown signal received; tearing down exposed blind tunnel...");
                 let _ = std::io::stdout().flush();
                 break;
@@ -315,12 +317,17 @@ pub async fn cmd_expose(args: ExposeArgs, nym_mode: NymMixnetMode) -> Result<(),
         }
     }
 
-    for sess in active_sessions {
-        sess.go_away().await;
-    }
-    session_tasks.abort_all();
-    drop(listener);
-    let _ = node.shutdown().await;
+    within_teardown_limit(async move {
+        let mut closing = tokio::task::JoinSet::new();
+        for sess in active_sessions {
+            closing.spawn(async move { sess.go_away().await });
+        }
+        while closing.join_next().await.is_some() {}
+        session_tasks.abort_all();
+        drop(listener);
+        let _ = node.shutdown().await;
+    })
+    .await;
     Ok(())
 }
 
@@ -479,10 +486,12 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
 
     let mut proxy_tasks = tokio::task::JoinSet::new();
     let mut tcp_seq = 0u64;
+    let shutdown = crate::cli_util::wait_shutdown_signal();
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
-            _ = crate::cli_util::wait_shutdown_signal() => {
+            _ = &mut shutdown => {
                 println!("Shutdown signal received; closing blind forward tunnel...");
                 let _ = std::io::stdout().flush();
                 break;
@@ -525,15 +534,31 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
         }
     }
 
-    let _ = stop_tx.send(true);
-    if let Some(sess) = current_mux.write().await.take() {
-        sess.go_away().await;
-    }
-    proxy_tasks.abort_all();
-    let _ = supervisor.await;
+    within_teardown_limit(async move {
+        let _ = stop_tx.send(true);
+        if let Some(sess) = current_mux.write().await.take() {
+            sess.go_away().await;
+        }
+        proxy_tasks.abort_all();
+        let _ = supervisor.await;
 
-    if let Ok(owned_node) = Arc::try_unwrap(node) {
-        let _ = owned_node.shutdown().await;
-    }
+        if let Ok(owned_node) = Arc::try_unwrap(node) {
+            let _ = owned_node.shutdown().await;
+        }
+    })
+    .await;
     Ok(())
+}
+
+/// Longest time a tunnel command may take to exit after a shutdown signal.
+const TEARDOWN_LIMIT: Duration = Duration::from_secs(20);
+
+/// Close politely, but never let an unreachable peer, relay or gateway block the exit.
+async fn within_teardown_limit(teardown: impl std::future::Future<Output = ()>) {
+    if tokio::time::timeout(TEARDOWN_LIMIT, teardown)
+        .await
+        .is_err()
+    {
+        warn!("some connections did not close in time; exiting anyway");
+    }
 }

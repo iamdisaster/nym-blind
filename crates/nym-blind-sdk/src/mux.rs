@@ -24,6 +24,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -51,6 +52,9 @@ const INBOUND_STREAM_QUEUE_CAP: usize = 16;
 
 /// Bounded accept queue for incoming logical streams.
 const ACCEPT_QUEUE_CAP: usize = 32;
+
+/// How long [`MuxSession::go_away`] waits for a peer that may never answer.
+const GO_AWAY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default maximum concurrent logical streams multiplexed over one `BlindStream`.
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 64;
@@ -412,19 +416,26 @@ impl MuxSession {
     }
 
     /// Send a graceful `GOAWAY` frame and close the multiplexer session.
+    ///
+    /// Waits at most 10 seconds for the peer to confirm, then closes the session anyway.
     pub async fn go_away(&self) {
+        self.go_away_within(GO_AWAY_TIMEOUT).await;
+    }
+
+    async fn go_away_within(&self, limit: Duration) {
         self.shared.goaway_received.store(true, Ordering::Release);
-        let _ = self
-            .out_tx
-            .send(MuxFrame::control(FrameKind::GoAway, 0, 0))
-            .await;
-        // Writer task marks `shared` closed immediately after flushing `GoAway` onto the wire;
-        // if writer already exited, mark closed right away.
-        if self.out_tx.is_closed() {
-            self.shared.mark_closed();
-        } else {
-            self.closed().await;
+        // The writer task marks `shared` closed once the transport confirms `GoAway`.
+        let confirmed = tokio::time::timeout(limit, async {
+            let goaway = MuxFrame::control(FrameKind::GoAway, 0, 0);
+            if self.out_tx.send(goaway).await.is_ok() {
+                self.closed().await;
+            }
+        })
+        .await;
+        if confirmed.is_err() {
+            debug!("peer did not confirm GOAWAY in time; closing anyway");
         }
+        self.shared.mark_closed();
     }
 }
 
@@ -1281,12 +1292,51 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     const _: fn() = || {
         fn assert_stream_traits<T: AsyncRead + AsyncWrite + Send + Unpin>() {}
         assert_stream_traits::<MuxStream>();
     };
+
+    /// Accepts writes but never confirms them, like a tunnel whose peer is gone.
+    struct SilentTransport;
+
+    impl AsyncRead for SilentTransport {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for SilentTransport {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn go_away_returns_when_the_peer_never_answers() {
+        let session = MuxSession::spawn_client(SilentTransport, MuxConfig::default());
+        let limit = Duration::from_millis(50);
+        let closed = tokio::time::timeout(limit * 40, session.go_away_within(limit)).await;
+        assert!(closed.is_ok(), "go_away hangs");
+        assert!(session.is_closed());
+    }
 
     #[tokio::test]
     async fn concurrent_bidirectional_streams_over_single_underlying_stream() {

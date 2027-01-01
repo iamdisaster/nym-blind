@@ -500,12 +500,12 @@ impl AsyncWrite for BlindStream {
             return Poll::Ready(Err(io::Error::other("stream io mutex poisoned")));
         };
 
-        if let Some(ref err) = io_state.fatal_error {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, err.clone())));
-        }
-
         if io_state.write_buf.is_empty() && io_state.all_sent_acked {
             return Poll::Ready(Ok(()));
+        }
+
+        if let Some(ref err) = io_state.fatal_error {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, err.clone())));
         }
 
         io_state.flush_waker = Some(cx.waker().clone());
@@ -519,10 +519,6 @@ impl AsyncWrite for BlindStream {
             return Poll::Ready(Err(io::Error::other("stream io mutex poisoned")));
         };
 
-        if let Some(ref err) = io_state.fatal_error {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, err.clone())));
-        }
-
         if !io_state.write_fin_requested {
             io_state.write_fin_requested = true;
             io_state.all_sent_acked = false;
@@ -530,6 +526,10 @@ impl AsyncWrite for BlindStream {
 
         if io_state.write_buf.is_empty() && io_state.write_fin_queued && io_state.all_sent_acked {
             return Poll::Ready(Ok(()));
+        }
+
+        if let Some(ref err) = io_state.fatal_error {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, err.clone())));
         }
 
         io_state.flush_waker = Some(cx.waker().clone());
@@ -596,6 +596,9 @@ struct RxPathState {
     last_sync_at: Instant,
     in_flight_replenish: Option<PendingReplenish>,
     consecutive_replenish_failures: u32,
+    /// The relay answered but no longer knows this channel (it restarted or the lease ended).
+    lost: bool,
+    replacement_requested_at: Option<Instant>,
 }
 
 pub(crate) struct SessionSpawnParams {
@@ -695,6 +698,8 @@ pub(crate) fn spawn_session(params: SessionSpawnParams) -> BlindStream {
             last_sync_at: now,
             in_flight_replenish: None,
             consecutive_replenish_failures: 0,
+            lost: false,
+            replacement_requested_at: None,
         })
         .collect();
 
@@ -751,6 +756,8 @@ pub(crate) fn spawn_session(params: SessionSpawnParams) -> BlindStream {
         send_initial_ack: params.send_initial_ack,
         last_rto_backoff_at: None,
         time_wait_deadline: None,
+        awaiting_peer_since: None,
+        failure: None,
         last_outbound_ack_at: now,
         last_cover_fec_end_seq: 0,
         stats: SessionStats::default(),
@@ -823,6 +830,10 @@ struct SessionEngine {
     send_initial_ack: bool,
     last_rto_backoff_at: Option<Instant>,
     time_wait_deadline: Option<Instant>,
+    /// Since when the peer owes us a frame; see `check_peer_silence`.
+    awaiting_peer_since: Option<Instant>,
+    /// Set when the session gives up; reported to the application as the stream error.
+    failure: Option<String>,
     last_outbound_ack_at: Instant,
     last_cover_fec_end_seq: u64,
     stats: SessionStats,
@@ -917,15 +928,59 @@ impl SessionEngine {
                 }
             }
 
-            if self.should_terminate() {
+            if self.failure.is_some() || self.should_terminate() {
                 break;
             }
         }
 
-        self.cleanup_channels().await;
+        // Nothing drives the stream any more, so pending reads, writes and flushes must end.
         if let Ok(mut io) = self.io.lock() {
-            io.read_eof = true;
+            if self.failure.is_none() {
+                io.read_eof = true;
+            }
+            io.fatal_error = Some(
+                self.failure
+                    .take()
+                    .unwrap_or_else(|| "session closed".to_string()),
+            );
             io.wake_all();
+        }
+        self.cleanup_channels().await;
+    }
+
+    /// Fail the session when the peer owes an answer and stays silent for
+    /// `peer_silence_timeout`. Any frame from the peer, even a bare ACK, restarts the wait.
+    fn check_peer_silence(&mut self, now: Instant) {
+        // A dropped stream ends through `should_terminate` instead.
+        if self.dropped.load(Ordering::Acquire) {
+            return;
+        }
+        let has_unsent = self.io.lock().is_ok_and(|io| !io.write_buf.is_empty());
+        let offer_pending = self
+            .rx_paths
+            .iter()
+            .any(|p| matches!(p.lifecycle, RxPathLifecycle::PendingReady { .. }));
+        let unreachable = !self.rx_paths.iter().any(|p| {
+            p.lifecycle == RxPathLifecycle::Active
+                && !p.lost
+                && p.consecutive_replenish_failures < self.config.dead_rx_replenish_threshold
+        });
+        if !(has_unsent || offer_pending || unreachable) && self.send_window.is_fully_acked() {
+            self.awaiting_peer_since = None;
+            return;
+        }
+        let since = *self.awaiting_peer_since.get_or_insert(now);
+        let silent_for = now.saturating_duration_since(since);
+        if silent_for >= self.config.peer_silence_timeout {
+            debug!(
+                session = ?&self.session_id[..4],
+                unreachable,
+                "peer stayed silent; closing the session with an error"
+            );
+            self.failure = Some(format!(
+                "connection lost: no answer from the peer for {} s",
+                silent_for.as_secs()
+            ));
         }
     }
 
@@ -987,6 +1042,7 @@ impl SessionEngine {
                 remaining_surbs,
             } => {
                 self.stats.surb_replenish_acks_received += 1;
+                let mut lost_path = None;
                 if let Some(rx) = self.rx_paths.iter_mut().find(|p| p.spec.token == token) {
                     let prev_estimated = rx.estimated_surbs;
                     rx.in_flight_replenish = None;
@@ -1005,6 +1061,17 @@ impl SessionEngine {
                     {
                         self.dirty_credit_paths.push_back(pid);
                     }
+                    // A live channel holds at least the SURBs that were just attached to it.
+                    if remaining_surbs == 0 && rx.lifecycle == RxPathLifecycle::Active && !rx.lost {
+                        rx.lost = true;
+                        lost_path = Some((pid, rx.spec.relay_id));
+                    }
+                }
+                if let Some((pid, relay_id)) = lost_path {
+                    debug!(path_id = pid, relay = %relay_id, "relay lost our Rx channel; replacing it");
+                    // The relay itself just answered, so it may carry the replacement.
+                    self.dead_relays.remove(&relay_id);
+                    self.request_rx_replacement(pid, true, now);
                 }
                 self.maybe_replenish_rx_paths(now).await;
                 if self.is_constant_rate().is_none() {
@@ -1063,6 +1130,7 @@ impl SessionEngine {
 
                 let was_awaiting_first_encrypted = self.responder_m2_resend.take().is_some();
                 self.stats.frames_received += 1;
+                self.awaiting_peer_since = None;
 
                 match session_frame {
                     SessionFrame::Data(df) => self.handle_data_frame(df, now).await,
@@ -1358,17 +1426,30 @@ impl SessionEngine {
 
         let Some(old) = self
             .rx_paths
-            .iter()
+            .iter_mut()
             .find(|p| p.spec.path_id == replacing_path_id)
         else {
             return;
         };
+        old.replacement_requested_at = Some(now);
         let generation = old.spec.generation.saturating_add(1);
         let gateway_idx = old.gateway_idx;
+        let reusable_relay = old.lost.then_some(old.spec.relay_id);
         let new_path_id = self.next_rx_path_id;
         self.next_rx_path_id = self.next_rx_path_id.saturating_add(1);
 
-        let excluded_relays = self.all_excluded_relays(now);
+        let mut excluded_relays = self.all_excluded_relays(now);
+        if let Some(relay_id) = reusable_relay {
+            // A lost channel leaves its relay free. Without this, a topology with no spare
+            // relay could never replace it.
+            let in_use = self
+                .rx_paths
+                .iter()
+                .any(|p| p.spec.relay_id == relay_id && p.spec.path_id != replacing_path_id);
+            if !in_use && !self.dead_relays.contains_key(&relay_id) {
+                excluded_relays.remove(&relay_id);
+            }
+        }
         self.opening_replacements.insert(replacing_path_id);
         self.last_scheduled_rotation_at = now;
 
@@ -1437,6 +1518,8 @@ impl SessionEngine {
             last_sync_at: now,
             in_flight_replenish: None,
             consecutive_replenish_failures: 0,
+            lost: false,
+            replacement_requested_at: None,
         });
 
         self.enqueue_or_send_control(offer).await;
@@ -1522,11 +1605,23 @@ impl SessionEngine {
             self.request_rx_replacement(replacing_path_id, is_failover, now);
         }
 
-        self.enqueue_or_send_control(ControlFrame::PathReady {
+        let ready = ControlFrame::PathReady {
             path_id: path.path_id,
             generation: path.generation,
-        })
-        .await;
+        };
+        // Confirm over the offered path itself: the older ones may be the ones that failed.
+        let offered_idx = self
+            .tx_paths
+            .iter()
+            .position(|t| t.spec.path_id == path.path_id);
+        match offered_idx {
+            Some(idx) if self.is_constant_rate().is_none() => {
+                let _ = self
+                    .send_session_frame_on(idx, &SessionFrame::Control(ready))
+                    .await;
+            }
+            _ => self.enqueue_or_send_control(ready).await,
+        }
         self.publish_state();
     }
 
@@ -1723,7 +1818,24 @@ impl SessionEngine {
             self.enqueue_or_send_control(notice).await;
         }
 
-        // 4. Scheduled time-based Hop-Scotch rotation.
+        // 4. Retry replacements of lost Rx paths whose first attempt failed.
+        let retry_lost: Vec<u16> = self
+            .rx_paths
+            .iter()
+            .filter(|p| {
+                p.lost
+                    && p.lifecycle == RxPathLifecycle::Active
+                    && p.replacement_requested_at.map_or(true, |t| {
+                        now.saturating_duration_since(t) >= self.config.control_retry_interval
+                    })
+            })
+            .map(|p| p.spec.path_id)
+            .collect();
+        for path_id in retry_lost {
+            self.request_rx_replacement(path_id, true, now);
+        }
+
+        // 5. Scheduled time-based Hop-Scotch rotation.
         if let Some(interval) = self.config.hop_scotch_interval {
             if !interval.is_zero()
                 && now.saturating_duration_since(self.last_scheduled_rotation_at) >= interval
@@ -1911,7 +2023,13 @@ impl SessionEngine {
         // 4. Hop-Scotch Make-Before-Break state machine & scheduled/reactive rotation.
         self.drive_hop_scotch_maintenance(now).await;
 
-        // 5. Outbound emission per active traffic profile.
+        // 5. A session that cannot reach its peer must not stay silent forever.
+        self.check_peer_silence(now);
+        if self.failure.is_some() {
+            return;
+        }
+
+        // 6. Outbound emission per active traffic profile.
         if let Some(interval) = self.is_constant_rate() {
             if now.saturating_duration_since(self.last_constant_rate_emit) >= interval {
                 self.last_constant_rate_emit = now;
@@ -2659,7 +2777,7 @@ impl SessionEngine {
         let mut dead_rx_to_replace: Vec<(u16, RelayId)> = Vec::new();
 
         for rx in &mut self.rx_paths {
-            if rx.lifecycle != RxPathLifecycle::Active {
+            if rx.lifecycle != RxPathLifecycle::Active || rx.lost {
                 continue;
             }
 
