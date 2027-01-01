@@ -375,19 +375,23 @@ async fn the_grace_epoch_has_its_own_relays_and_the_result_loads() {
         .is_ok());
 }
 
-/// Serves the same list, but sorted anew after the first page of the first pass.
-struct Resorting(std::sync::atomic::AtomicUsize);
+/// Serves pages from a cache. The first page of the usual size was put there before the list
+/// was sorted anew, and the other ones after it.
+struct Cached(std::sync::atomic::AtomicUsize);
 
 #[async_trait::async_trait]
-impl DiscoveryHttp for Resorting {
+impl DiscoveryHttp for Cached {
     async fn get_text(&self, url: &str) -> Result<String, EpochError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let count = 3 * EXPLORER_PAGE_SIZE as usize;
-        let asked = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let page = (0..4)
-            .find(|p| url == explorer_page_url("http://node-status.test", *p, EXPLORER_PAGE_SIZE));
-        let start = page.unwrap() as usize * EXPLORER_PAGE_SIZE as usize;
-        let items: Vec<Value> = (start..count.min(start + EXPLORER_PAGE_SIZE as usize))
-            .map(|i| if asked == 0 { i } else { count - 1 - i })
+        let (page, size) = (0..5)
+            .flat_map(|page| (150..=EXPLORER_PAGE_SIZE).map(move |size| (page, size)))
+            .find(|(page, size)| url == explorer_page_url("http://node-status.test", *page, *size))
+            .unwrap();
+        let old = page == 0 && size == EXPLORER_PAGE_SIZE;
+        let start = (page * size) as usize;
+        let items: Vec<Value> = (start..count.min(start + size as usize))
+            .map(|i| if old { i } else { count - 1 - i })
             .map(|id| json!({ "node_id": id, "description": null }))
             .collect();
         Ok(json!({ "total": count, "items": items }).to_string())
@@ -395,13 +399,13 @@ impl DiscoveryHttp for Resorting {
 }
 
 #[tokio::test]
-async fn all_nodes_are_read_although_the_server_sorts_them_anew() {
-    let http = Resorting(std::sync::atomic::AtomicUsize::new(0));
+async fn all_nodes_are_read_although_cached_pages_do_not_fit_together() {
+    let http = Cached(std::sync::atomic::AtomicUsize::new(0));
     let nodes = fetch_descriptions(&http, &["http://node-status.test".to_string()])
         .await
         .unwrap();
     assert_eq!(nodes.len(), 3 * EXPLORER_PAGE_SIZE as usize);
-    assert_eq!(http.0.into_inner(), 6, "two passes of three pages");
+    assert_eq!(http.0.into_inner(), 3 + 4, "pages of 200, then of 199");
 }
 
 #[tokio::test]
