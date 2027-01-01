@@ -116,13 +116,13 @@ Every packet starts with the logical count as a 2-byte big-endian number. The re
 
 ## Gateway pool
 
-A peer uses several Nym clients at once, so that no single gateway sees all of its traffic.
+A peer can use several Nym clients at once, so that no single gateway sees all of its traffic. The default is one, because each client sends about 1.1 Mbit/s [all the time](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection).
 
 `GatewayPool::new(backend, GatewayPoolConfig { pool_size, strategy })`
 
 | Setting | Default | Options |
 | --- | --- | --- |
-| `pool_size` | 2 | At least 1 |
+| `pool_size` | 1 | At least 1 |
 | `strategy` | `RoundRobin` | `RoundRobin`, `Random { seed }` |
 
 | Method | What it does |

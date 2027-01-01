@@ -33,12 +33,12 @@ Version 1.0.0. Before you rely on it, you should know:
 - There is no public set of relays. You run your own, or agree on one with others.
 - A connection can go silent without an error, for example when its relays are restarted. See [Known limits](crates/transport/transport.md#known-limits).
 - Finding relays automatically (`discover-topology`) is experimental and does not work on the live network yet.
-- It is slow. In our tests with `nym-default`, a small request through a tunnel took from 7 seconds to almost a minute. See [Nym modes](nym-development_vs_nym_default.md#what-it-means-for-the-connection).
+- Everything crosses a mixnet, so expect to wait: a small request through a tunnel took about 2 seconds in our tests, and much longer on a line with too little upload. See [Requirements](#requirements).
 
 ## Requirements
 
 - Rust 1.81 or later
-- Internet access to the Nym network
+- Internet access to the Nym network, with enough upload. In the normal mode, a peer sends about 1.1 Mbit/s **all the time**, and a relay at least as much. See [Nym modes](nym-development_vs_nym_default.md#what-it-means-for-the-connection)
 - `jq` for the quick start
 - At least 4 relays; 6 or more are better
 
@@ -62,7 +62,7 @@ Everything on one machine, over the real Nym network. This setup is for trying t
 NYM_MODE=nym-development ./scripts/setup_unsigned_topology.sh
 ```
 
-`nym-development` lowers the traffic of the relays, because several Nym clients on one connection can overload it.
+`nym-development` lowers the traffic of the relays, because several Nym clients can overload one line.
 
 **2. Create a key for Anna and let her listen:**
 

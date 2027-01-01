@@ -104,6 +104,8 @@ The relay refuses to change identity by accident:
 | A `--relay-id` different from the stored one | Error, unless you add `--force-relay-id` |
 | A `--gateway` different from the stored one | Error, unless you add `--rotate-gateway`. The address changes |
 
+In `nym-default`, a relay sends at least 1.1 Mbit/s **all the time**, about 12 GB a day. A server suits it better than a home line with a slow upload. See [Nym modes](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection).
+
 Keep the system clock correct. Proof-of-work challenges change every 60 seconds and are derived from the clock; the relay accepts the current, the previous and the next one.
 
 ## Joining a topology

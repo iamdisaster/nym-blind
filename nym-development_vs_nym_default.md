@@ -34,22 +34,39 @@ Unchanged in both modes:
 
 ## What it means for the connection
 
-The steady stream of `nym-default` costs bandwidth all the time, for every client. A relay is one client and a peer is two by default. Four relays and two peers on one machine are therefore eight clients, which can overload a home connection. Connections then become slow or fail.
+`nym-default` uses your **upload** all the time, even when you do nothing. We measured about 137 kB/s for each Nym client of a peer. The table is calculated from that; a relay also sends the traffic it passes on:
 
-Measured on 1 January 2027: a small HTTP request through an `expose`/`forward` tunnel on the real Nym network, with four relays and both peers on **one machine**. One run per row.
+| You run | Nym clients | Constant upload | Per day |
+| --- | --- | --- | --- |
+| A relay, or a peer | 1 | 1.1 Mbit/s | 12 GB |
+| A peer with `--gateways 2` | 2 | 2.2 Mbit/s | 24 GB |
+| `expose` and `forward` on one line | 2 | 2.2 Mbit/s | 24 GB |
 
-| Relays | Peers | Requests | Median | Range | Failed |
-| --- | --- | --- | --- | --- | --- |
-| `nym-development` | `nym-development` | 13 | 1.4 s | 0.7–3.4 s | 0 |
-| `nym-development` | `nym-default` | 8 | 12 s | 7–50 s | 1, after 90 s |
-| `nym-default` | `nym-default` | 8 | 39 s | 37–54 s | 0 |
+In `nym-development`, a client without much to do uses about 3 kB/s.
 
-In the last row, the Nym clients reported overload all the time, so part of the delay comes from running everything on one machine. In the second row they hardly did, and it was still much slower than the first. Expect `nym-default` to be clearly slower, and measure your own setup before you rely on it.
+**If the line cannot carry this, everything becomes slow.** Your own packets then wait in the same queue as the cover packets. Typical signs are long waits and the log message `Trying to increase delay multipler higher than allowed`.
 
-For tests on one machine there are two options:
+Measured on 1 January 2027 on the real Nym network, with a small HTTP request through an `expose`/`forward` tunnel. Both peers and all four relays shared **one home line** with a slow upload of a few Mbit/s:
 
-- everything in `nym-development`, or
-- only the relays in `nym-development` and the peers in `nym-default`.
+| Relays | Peers | Gateways per peer | Upload needed | Requests | Median | Range |
+| --- | --- | --- | --- | --- | --- | --- |
+| `nym-development` | `nym-development` | 2 | 0.2 Mbit/s | 8 | 1.7 s | 0.7–2.3 s |
+| `nym-development` | `nym-default` | 1 | 2.2 Mbit/s | 16 | 2.1 s | 1.2–2.9 s |
+| `nym-development` | `nym-default` | 2 | 4.4 Mbit/s | 24, one failed | 13 s | 3–50 s |
+| `nym-default` | `nym-default` | 1 | 6.6 Mbit/s | 8 | 28 s | 16–38 s |
+| `nym-default` | `nym-default` | 2 | 8.8 Mbit/s | 16 | 42 s | 37–62 s |
+
+The upload needed is calculated from the number of Nym clients on the line. The delay follows it, not the mode: while the line could carry the traffic, `nym-default` was about as fast as `nym-development`. When more was needed, the peers together never got more than about 2.2 Mbit/s through, and seconds of data were waiting in the queues.
+
+The last two rows therefore do not show what `nym-default` costs in normal use, where relays and peers run on different lines and each needs only its own part. We have not measured that setup yet.
+
+What to do on a slow line:
+
+- Leave `--gateways` at 1, the default.
+- Run relays somewhere else, for example on a small server.
+- For tests on one machine, run the relays, or everything, in `nym-development`.
+
+On a fast line, `--gateways 2` can be worth its traffic: each of two Nym clients then carries about half of your packets, so a single Nym gateway sees only that half, provided the clients got different gateways. Opening a channel can also be tried again through the second client if the first gets no answer. In either case, a gateway sees neither the content nor whom you talk to.
 
 The mode is a local matter. Peers and relays in different modes work together, and it does not appear in the topology.
 

@@ -98,7 +98,7 @@ async fn main() -> Result<(), SdkError> {
 }
 ```
 
-Everything crosses the mixnet twice, so expect to wait. Connecting can take a minute or more, and a small request several seconds to almost a minute. See the [measurements](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection).
+Everything crosses the mixnet twice, so expect to wait: in our tests, connecting took about 10 seconds and a small request about 2. Both take much longer if the line has too little upload. A node needs about 1.1 Mbit/s all the time. See the [measurements](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection).
 
 ## Concepts
 
@@ -134,7 +134,7 @@ The [architecture overview](../../nym-blind.md) explains how they work together.
 | `recovery_profile(profile)` | `Standard` | See [Tuning](#tuning) |
 | `enable_wake_capsule(bool)` | `true` | See [Calling offline peers](#calling-offline-peers) |
 | `nym_mode(mode)` | `NymDefault` | See [Nym modes](../../nym-development_vs_nym_default.md) |
-| `gateways(n)` | 2 | Nym clients used in parallel |
+| `gateways(n)` | 1 | Nym clients used in parallel. Each needs about 1.1 Mbit/s upload in `nym-default` |
 | `preferred_gateway(id)` | Automatic | Nym gateway for **all** clients of this node |
 | `surbs_per_frame(n)` | 1 | Leave at 1 unless you change the frame size |
 | `transport_config(config)` | | All transport settings; explicit builder calls override it |

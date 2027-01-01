@@ -256,7 +256,7 @@ For `listen`, `dial`, `expose` and `forward`:
 | `--profile elastic-bulk\|constant-rate` | `elastic-bulk` | Send when needed, or at a constant rate |
 | `--interval-ms <n>` | 250 | Interval of `constant-rate`; at least 25 |
 | `--recovery standard\|interactive\|constant-rate-cover-fec` | `standard` | See [Recovery profiles](../transport/transport.md#recovery-profiles) |
-| `--gateways <n>` | 2 | Nym clients in parallel |
+| `--gateways <n>` | 1 | Nym clients in parallel. Each needs about 1.1 Mbit/s upload in `nym-default`. See [Nym modes](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection) |
 | `--gateway <id>` | Automatic | One Nym gateway for all of them |
 | `--surbs-per-frame <n>` | 1 | Leave at 1 |
 | `--nym-mode <mode>` | `nym-default` | See [Nym modes](../../nym-development_vs_nym_default.md) |
@@ -285,7 +285,7 @@ nym-blind live-smoke
 
 Starts four relays and two peers in one process, signs a topology, connects the peers over the real Nym network, sends 32 KiB back and forth and compares the hash. Use it to find out whether your machine and the Nym network work, before you look for errors in your own setup.
 
-Options: `--bytes` (32768), `--gateways` (2), `--surbs-per-frame` (1).
+Options: `--bytes` (32768), `--gateways` (1), `--surbs-per-frame` (1).
 
 ## Discovery
 
@@ -335,5 +335,5 @@ The command does not check the address. Discovery ignores lines with an invalid 
 | `manifest declares untrusted authority` | Add the missing `--trust-authority`, or do not use the file |
 | ``unknown field `version` `` | A signed file was given to `--unsigned-topology`. Use `--topology` |
 | A tunnel stops responding | Restart `forward`; see [Tunneling TCP](#tunneling-tcp) |
-| Everything is slow | Normal to a degree, above all in `nym-default`; see the [measurements](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection). For tests, try `--nym-mode nym-development` |
+| Everything is slow, or the log says `Trying to increase delay multipler higher than allowed` | The line has too little upload. Leave `--gateways` at 1, and run relays elsewhere. See [Nym modes](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection) |
 | `forward` does not exit, or `Address already in use` | A `forward` with a silent tunnel is still running. End it with `kill -9` |

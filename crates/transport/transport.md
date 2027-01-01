@@ -173,7 +173,7 @@ Before a peer can receive anything, it opens channels on relays of its choice (2
 1. Create a random token and a random close secret.
 2. Solve the proof of work of that relay.
 3. Send `OpenChannel` with the initial SURBs (24, plus 1 for the acknowledgement).
-4. Wait for the acknowledgement. If it does not arrive, try again through another gateway client. If the relay asks for more work, do more work.
+4. Wait for the acknowledgement. If it does not arrive, try again, through another gateway client if there is one. If the relay asks for more work, do more work.
 
 All paths open in parallel. If a chosen relay does not answer, another unused relay takes its place when there is one.
 
@@ -334,7 +334,7 @@ If a peer loses all its receive paths at once, for example because its relays we
 | --- | --- | --- |
 | `rendezvous_k` | 3 | Rendezvous relays per peer |
 | `paths_per_direction` | 2 | Receive paths per peer |
-| `gateway_pool` | 2, round robin | See [mixnet-adapter](../mixnet-adapter/mixnet-adapter.md#gateway-pool) |
+| `gateway_pool` | 1, round robin | See [mixnet-adapter](../mixnet-adapter/mixnet-adapter.md#gateway-pool) |
 | `default_profile` | `ElasticBulk` 64 / 20 | Profile used by `dial` |
 | `initial_surbs_per_path` | 24 | SURBs when opening a path |
 | `target_surbs_per_path` | 48 | Stock to aim for |
