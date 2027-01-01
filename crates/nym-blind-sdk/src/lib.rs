@@ -37,7 +37,7 @@ pub use core_crypto::{BlindedPeerId, EpochSeed, IdentityKeypair, PeerId, RelayId
 pub use discovery::{
     discover_unsigned_topology, discover_unsigned_topology_report,
     discover_unsigned_topology_report_with, discover_unsigned_topology_with, format_announce_line,
-    is_valid_nym_address, parse_nym_blind_announcement, resolve_epochs, Announcement,
+    is_valid_nym_address, next_check, parse_nym_blind_announcement, resolve_epochs, Announcement,
     DiscoveredTopology, DiscoveryConfig, DiscoveryError, DiscoveryHttp, DiscoveryMetadata,
     DiscoveryReport, LeftOut, MapDiscoveryHttp, ReqwestDiscoveryHttp, ResolvedEpoch,
     ResolvedEpochPair, DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
@@ -61,7 +61,7 @@ pub use transport::{
 pub use transport::{
     ActiveRelaySnapshot, AuthoritySignature, BlindStream, BlindStreamHandle, EpochTopology,
     ManifestRelayEntry, RecoveryProfile, RelayDescriptor, SessionStats as SessionMetrics,
-    SessionStats, SignedTopologyManifest, TransportConfig, DEFAULT_RENDEZVOUS_K,
+    SessionStats, SignedTopologyManifest, Topologies, TransportConfig, DEFAULT_RENDEZVOUS_K,
     DEFAULT_UNSIGNED_INITIAL_TIME_SECS, DEFAULT_UNSIGNED_POW_BITS,
     DEFAULT_UNSIGNED_POW_BUCKET_SECS,
 };

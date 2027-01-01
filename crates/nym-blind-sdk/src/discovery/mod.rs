@@ -16,10 +16,8 @@
 mod chain;
 mod config;
 mod directory;
-mod epoch;
 mod error;
 mod filter;
-mod http;
 mod parse;
 mod schema;
 
@@ -32,26 +30,23 @@ use crate::error::SdkError;
 
 pub use chain::{contract_query_url, SCORE_EPOCHS};
 pub use config::{
-    DiscoveryConfig, DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
-    DEFAULT_MIN_RELAYS, DEFAULT_MIN_STAKE_NYM, DEFAULT_MIXNET_CONTRACT, DEFAULT_NODE_STATUS_URL,
-    DEFAULT_NYX_RPC_URL, DEFAULT_PERFORMANCE_CONTRACT, EPOCH_SEED_DOMAIN,
+    DiscoveryConfig, DEFAULT_MIN_PERFORMANCE_SCORE, DEFAULT_MIN_RELAYS, DEFAULT_MIN_STAKE_NYM,
+    DEFAULT_MIXNET_CONTRACT, DEFAULT_NODE_STATUS_URL, DEFAULT_PERFORMANCE_CONTRACT,
 };
 pub use directory::{explorer_page_url, EXPLORER_PAGE_SIZE};
-pub use epoch::{
-    decode_block_hash, derive_epoch_seed, epoch_from_height, resolve_epochs, ResolvedEpoch,
-    ResolvedEpochPair,
-};
 pub use error::DiscoveryError;
 pub use filter::{select_blind_relays, LeftOut, Selection};
-pub use http::{join_url, DiscoveryHttp, MapDiscoveryHttp, ReqwestDiscoveryHttp};
 pub use parse::{
     announced_relay, format_announce_line, is_valid_nym_address, parse_nym_blind_announcement,
     AnnouncedRelay, Announcement, ANNOUNCE_PREFIX,
 };
 
+pub use relay::epoch::{
+    next_check, DiscoveryHttp, MapDiscoveryHttp, ReqwestDiscoveryHttp, ResolvedEpoch,
+    ResolvedEpochPair, DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS, DEFAULT_NYX_RPC_URL,
+};
+
 use directory::fetch_descriptions;
-use epoch::ResolvedEpoch as Epoch;
-use http::ReqwestDiscoveryHttp as LiveHttp;
 
 /// Diagnostic counters and Nyx boundary metadata from one discovery run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +104,7 @@ pub struct DiscoveryReport {
 pub async fn discover_unsigned_topology(
     config: &DiscoveryConfig,
 ) -> Result<DiscoveredTopology, SdkError> {
-    let http = LiveHttp::new()?;
+    let http = ReqwestDiscoveryHttp::new().map_err(DiscoveryError::from)?;
     discover_unsigned_topology_with(config, &http).await
 }
 
@@ -129,7 +124,7 @@ pub async fn discover_unsigned_topology_with(
 pub async fn discover_unsigned_topology_report(
     config: &DiscoveryConfig,
 ) -> Result<DiscoveryReport, SdkError> {
-    let http = LiveHttp::new()?;
+    let http = ReqwestDiscoveryHttp::new().map_err(DiscoveryError::from)?;
     discover_unsigned_topology_report_with(config, &http).await
 }
 
@@ -143,6 +138,16 @@ pub async fn discover_unsigned_topology_report_with(
     discover_report_inner(config, http)
         .await
         .map_err(Into::into)
+}
+
+/// The current epoch, and the previous one while it also counts.
+pub async fn resolve_epochs(
+    config: &DiscoveryConfig,
+    http: &dyn DiscoveryHttp,
+) -> Result<ResolvedEpochPair, SdkError> {
+    relay::epoch::resolve_epochs(&config.epoch_rules(), http)
+        .await
+        .map_err(|e| SdkError::Discovery(e.to_string()))
 }
 
 async fn discover_inner(
@@ -167,7 +172,7 @@ async fn discover_report_inner(
     http: &dyn DiscoveryHttp,
 ) -> Result<DiscoveryReport, DiscoveryError> {
     config.validate()?;
-    let epochs = resolve_epochs(config, http).await?;
+    let epochs = relay::epoch::resolve_epochs(&config.epoch_rules(), http).await?;
     let nodes = fetch_descriptions(http, &config.node_status_urls).await?;
     let selection = select_blind_relays(config, http, &epochs.primary, &nodes).await?;
     let metadata = DiscoveryMetadata {
@@ -216,7 +221,7 @@ async fn discover_report_inner(
 }
 
 fn topology_from_epoch(
-    epoch: &Epoch,
+    epoch: &ResolvedEpoch,
     relays: Vec<transport::RelayDescriptor>,
 ) -> Result<EpochTopology, DiscoveryError> {
     EpochTopology::from_unsigned(

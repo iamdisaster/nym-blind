@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use core_crypto::RelayId;
+use relay::epoch::{derive_epoch_seed, EpochError};
 use serde_json::{json, Value};
 use transport::{load_unsigned_topology_json, unsigned_topology_to_json};
 
@@ -154,37 +155,6 @@ fn rpc_status(height: u64) -> String {
 fn rpc_block(hash_byte: u8) -> String {
     let hash = hex::encode_upper([hash_byte; 32]);
     format!(r#"{{"jsonrpc":"2.0","result":{{"block_id":{{"hash":"{hash}"}}}}}}"#)
-}
-
-#[test]
-fn epoch_from_height_computes_id_and_boundary_and_rejects_pre_first_epoch() {
-    assert_eq!(epoch_from_height(200, 100).unwrap(), (2, 200));
-    assert_eq!(epoch_from_height(250, 100).unwrap(), (2, 200));
-    assert_eq!(epoch_from_height(100, 100).unwrap(), (1, 100));
-    assert!(epoch_from_height(99, 100).is_err());
-    assert!(epoch_from_height(100, 0).is_err());
-}
-
-#[test]
-fn derive_epoch_seed_is_deterministic_blake3() {
-    let hash = [0xABu8; 32];
-    let seed = derive_epoch_seed(2, 200, &hash);
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(EPOCH_SEED_DOMAIN);
-    hasher.update(&2u64.to_le_bytes());
-    hasher.update(&200u64.to_le_bytes());
-    hasher.update(&hash);
-    assert_eq!(seed.as_bytes(), hasher.finalize().as_bytes());
-    assert_eq!(seed, derive_epoch_seed(2, 200, &hash));
-    assert_ne!(seed, derive_epoch_seed(3, 300, &hash));
-}
-
-#[test]
-fn decode_block_hash_accepts_uppercase_tendermint_hex() {
-    let hex_hash = "AB".repeat(32);
-    let decoded = decode_block_hash(&hex_hash).unwrap();
-    assert_eq!(decoded, [0xABu8; 32]);
-    assert!(decode_block_hash("abcd").is_err());
 }
 
 #[test]
@@ -410,7 +380,7 @@ struct Resorting(std::sync::atomic::AtomicUsize);
 
 #[async_trait::async_trait]
 impl DiscoveryHttp for Resorting {
-    async fn get_text(&self, url: &str) -> Result<String, DiscoveryError> {
+    async fn get_text(&self, url: &str) -> Result<String, EpochError> {
         let count = 3 * EXPLORER_PAGE_SIZE as usize;
         let asked = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let page = (0..4)

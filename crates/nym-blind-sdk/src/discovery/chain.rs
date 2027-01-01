@@ -11,8 +11,9 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use super::http::{join_url, DiscoveryHttp};
-use super::schema::{unwrap_rpc_result, AbciQueryResult};
+use relay::epoch::{join_url, unwrap_rpc_result, DiscoveryHttp};
+
+use super::schema::AbciQueryResult;
 use super::{DiscoveryConfig, DiscoveryError};
 
 /// Nym epochs, one hour each, whose scores are averaged.
@@ -61,7 +62,8 @@ async fn ask(
     let mut last_err = DiscoveryError::Rpc("no Nyx RPC URLs succeeded for a contract".to_string());
     for base in config.nyx_rpc_urls.iter().filter(|u| !u.trim().is_empty()) {
         let url = contract_query_url(base, contract, question, height);
-        match http.get_text(&url).await.and_then(|b| parse_answer(&b)) {
+        let answer = http.get_text(&url).await.map_err(DiscoveryError::from);
+        match answer.and_then(|body| parse_answer(&body)) {
             Ok(answer) => match agreed {
                 Some(ref first) if *first != answer => {
                     return Err(DiscoveryError::Rpc(format!(

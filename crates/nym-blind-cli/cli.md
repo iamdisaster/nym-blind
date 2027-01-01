@@ -313,7 +313,7 @@ It finds the relays that operators of Nym nodes announce, and everybody who runs
 
 The URL options can be repeated. People who want to meet must use the same epoch length, stake and score. The requests do **not** go through the mixnet, so the servers see your IP address.
 
-An operator adds the line that this command prints to the description of the Nym node:
+For operators, a relay started with [`--nym-node`](../relay/relay.md#on-a-nym-node) prints the line for the description of the Nym node. This command makes the same line for any address:
 
 ```bash
 nym-blind announce-line --nym-address <address of the relay>

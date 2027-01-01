@@ -22,6 +22,17 @@ impl GraceEpoch {
     }
 }
 
+/// The epochs that a relay accepts at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayEpochs {
+    /// Active epoch identifier.
+    pub epoch_id: u64,
+    /// Active epoch seed.
+    pub epoch_seed: EpochSeed,
+    /// Second epoch accepted during a transition window.
+    pub grace: Option<GraceEpoch>,
+}
+
 /// Runtime configuration for a RAM-only [`crate::BlindRelay`].
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -99,6 +110,15 @@ impl RelayConfig {
         self.grace_epoch = Some(grace);
         self.validate()?;
         Ok(self)
+    }
+
+    /// The epochs in this configuration.
+    pub fn epochs(&self) -> RelayEpochs {
+        RelayEpochs {
+            epoch_id: self.epoch_id,
+            epoch_seed: self.epoch_seed,
+            grace: self.grace_epoch,
+        }
     }
 
     /// Validate epoch configuration. A grace epoch must not reuse the primary `epoch_id`.

@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
+use relay::epoch::{join_url, DiscoveryHttp};
 use tracing::warn;
 
-use super::http::{join_url, DiscoveryHttp};
 use super::schema::{ExplorerNode, ExplorerPage};
 use super::DiscoveryError;
 

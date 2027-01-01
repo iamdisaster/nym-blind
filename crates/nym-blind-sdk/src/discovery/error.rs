@@ -9,11 +9,11 @@ pub enum DiscoveryError {
     #[error("invalid discovery config: {0}")]
     Config(String),
 
-    /// HTTP fetch or JSON decoding failed.
-    #[error("discovery HTTP error: {0}")]
-    Http(String),
+    /// The epoch could not be read, or a server did not answer.
+    #[error(transparent)]
+    Epoch(#[from] relay::epoch::EpochError),
 
-    /// Nyx RPC responses were missing, malformed, or disagreed.
+    /// Answers of a contract were missing, malformed, or disagreed.
     #[error("Nyx RPC error: {0}")]
     Rpc(String),
 

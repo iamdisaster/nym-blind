@@ -14,11 +14,12 @@
 
 pub mod cli;
 pub mod config;
+pub mod epoch;
 pub mod node;
 pub mod service;
 pub mod wake_store;
 
-pub use config::{GraceEpoch, RelayConfig};
+pub use config::{GraceEpoch, RelayConfig, RelayEpochs};
 pub use node::{
     read_stored_relay_id, resolve_persistent_relay_id, BlindRelayNode, BlindRelayNodeBuilder,
 };

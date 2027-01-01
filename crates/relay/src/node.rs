@@ -10,7 +10,7 @@ use mixnet_adapter::{
 use rand::rngs::OsRng;
 use rand::RngCore;
 
-use crate::{BlindRelay, BlindRelayHandle, GraceEpoch, RelayConfig, RelayStats};
+use crate::{BlindRelay, BlindRelayHandle, GraceEpoch, RelayConfig, RelayEpochs, RelayStats};
 
 const RELAY_ID_FILENAME: &str = "blind_relay_id";
 
@@ -314,8 +314,6 @@ impl BlindRelayNodeBuilder {
             .map_err(|e| MixnetError::Backend(e.to_string()))?;
 
         let active_relay_id = cfg.relay_id;
-        let active_epoch_id = cfg.epoch_id;
-        let active_epoch_seed = cfg.epoch_seed;
 
         let backend = NymSdkBackend::new(NymSdkBackendConfig {
             mixnet_mode: self.nym_mode,
@@ -330,8 +328,6 @@ impl BlindRelayNodeBuilder {
 
         Ok(BlindRelayNode {
             handle,
-            epoch_id: active_epoch_id,
-            epoch_seed: active_epoch_seed,
             nym_mode: self.nym_mode,
         })
     }
@@ -341,8 +337,6 @@ impl BlindRelayNodeBuilder {
 #[derive(Debug)]
 pub struct BlindRelayNode {
     handle: BlindRelayHandle,
-    epoch_id: u64,
-    epoch_seed: EpochSeed,
     nym_mode: NymMixnetMode,
 }
 
@@ -364,12 +358,17 @@ impl BlindRelayNode {
 
     /// Active epoch identifier.
     pub fn epoch_id(&self) -> u64 {
-        self.epoch_id
+        self.handle.epochs().epoch_id
     }
 
     /// Active 32-byte [`EpochSeed`].
     pub fn epoch_seed(&self) -> EpochSeed {
-        self.epoch_seed
+        self.handle.epochs().epoch_seed
+    }
+
+    /// Move the running relay to other epochs. Open channels stay, so nobody is cut off.
+    pub fn set_epochs(&self, epochs: RelayEpochs) {
+        self.handle.set_epochs(epochs);
     }
 
     /// Active [`NymMixnetMode`] (`nym-default` or `nym-development`).

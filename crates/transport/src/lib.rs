@@ -18,6 +18,7 @@
 pub mod arq;
 pub mod config;
 pub mod endpoint;
+mod epochs;
 pub mod error;
 pub mod manifest;
 pub mod session;
@@ -29,6 +30,7 @@ pub use arq::{
 };
 pub use config::{RecoveryProfile, TransportConfig, DEFAULT_RENDEZVOUS_K};
 pub use endpoint::{BlindEndpoint, BlindListener};
+pub use epochs::Topologies;
 pub use error::TransportError;
 pub use manifest::{
     AuthoritySignature, ManifestRelayEntry, SignedTopologyManifest, MANIFEST_SCHEMA_VERSION,

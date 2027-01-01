@@ -7,8 +7,9 @@ use core_crypto::RelayId;
 use mixnet_adapter::MixnetAddress;
 use transport::RelayDescriptor;
 
+use relay::epoch::DiscoveryHttp;
+
 use super::chain::{node_at, score_at, scoring_epoch_at};
-use super::http::DiscoveryHttp;
 use super::parse::{announced_relay, decode_key, AnnouncedRelay};
 use super::schema::ExplorerNode;
 use super::{DiscoveryConfig, DiscoveryError, ResolvedEpoch};

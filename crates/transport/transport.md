@@ -337,13 +337,26 @@ When the relays change, peers do not all switch at the same moment. `BlindEndpoi
 - A caller tries: current epoch, grace epoch, wake capsule in the current epoch, wake capsule in the grace epoch.
 - After `grace_expires_at_unix_secs`, the grace epoch is no longer used.
 
-The two epoch ids must differ. Running sessions keep the topology they started with.
+The two epoch ids must differ.
+
+### Changing topology while connected
+
+`BlindEndpoint::set_topologies` moves an endpoint to other topologies while it is in use, usually to those of the next epoch:
+
+```rust,ignore
+endpoint.set_topologies(Topologies::new(next, Some(current), Some(grace_ends))?);
+```
+
+- Open sessions go on. Their channels stay where they are, and each new one is opened on a relay of the new topology. During the grace epoch, relays that are in both come first, because the other side may not have changed yet.
+- A listener registers at once at its relays in the new epoch. Nobody has to call `listen` again.
+- The next `dial` uses the new topology.
+
+Change before the relays stop accepting the old epoch. After that, a session that stayed behind cannot open new channels.
 
 ## Known limits
 
 - A restarted relay has also forgotten the listeners registered on it. They register again within 4 minutes. Until then, callers can get `PeerOffline` if this happened to all rendezvous relays of a peer.
 - A session belongs to one pair of peers and does not survive a restart of either process.
-- Sessions do not move to a new epoch. Reconnect with the new topology.
 - There is no rekeying during a session.
 
 ## Configuration reference
@@ -438,4 +451,4 @@ cargo test -p transport                    # offline
 cargo test -p transport -- --ignored       # needs the real Nym network
 ```
 
-`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/channel_loss.rs` restarts relays under a running session and checks that it recovers or reports an error. `tests/keepalive.rs` does the same for a peer that crashes while the session is idle. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.
+`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/channel_loss.rs` restarts relays under a running session and checks that it recovers or reports an error. `tests/keepalive.rs` does the same for a peer that crashes while the session is idle. `tests/epoch_change.rs` moves relays and peers to the next epoch under a running session. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.

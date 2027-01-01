@@ -1,7 +1,7 @@
 //! Discovery configuration and defaults.
 
-/// Default Nyx Tendermint RPC endpoint.
-pub const DEFAULT_NYX_RPC_URL: &str = "https://rpc.nymtech.net";
+use relay::epoch::{EpochRules, DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS, DEFAULT_NYX_RPC_URL};
+
 /// Mixnet contract on Nyx: who bonded which node, and the stake.
 pub const DEFAULT_MIXNET_CONTRACT: &str =
     "n17srjznxl9dvzdkpwpw24gg668wc73val88a6m5ajg6ankwvz9wtst0cznr";
@@ -10,10 +10,6 @@ pub const DEFAULT_PERFORMANCE_CONTRACT: &str =
     "n1gjjt4v9hjnnnjlxe6y27twjhf6lsp8vm9ju0g5d308dhavujna9q69n5vp";
 /// Default Node Status API base URL. `/explorer/v3/nym-nodes` lives here.
 pub const DEFAULT_NODE_STATUS_URL: &str = "https://mainnet-node-status-api.nymtech.cc";
-/// Default epoch length in Nyx blocks (~7 days at ~6s/block).
-pub const DEFAULT_EPOCH_BLOCKS: u64 = 100_000;
-/// Default grace window after an epoch boundary (~24h).
-pub const DEFAULT_GRACE_BLOCKS: u64 = 14_400;
 /// Default minimum mean score in `[0.0, 1.0]`.
 pub const DEFAULT_MIN_PERFORMANCE_SCORE: f64 = 0.90;
 /// Default minimum stake, pledge plus delegations, in NYM.
@@ -21,8 +17,6 @@ pub const DEFAULT_MIN_STAKE_NYM: u128 = 100_000;
 /// Default minimum number of relays. Below four, a session cannot use different relays for
 /// each direction.
 pub const DEFAULT_MIN_RELAYS: usize = 4;
-/// Domain separator mixed into the deterministic epoch seed.
-pub const EPOCH_SEED_DOMAIN: &[u8] = b"nyxser-topology-v1";
 
 /// Runtime configuration for Nyx epoch resolution and Nym node discovery.
 #[derive(Debug, Clone)]
@@ -66,19 +60,10 @@ impl Default for DiscoveryConfig {
 impl DiscoveryConfig {
     /// Validate numeric bounds before any network request.
     pub fn validate(&self) -> Result<(), super::DiscoveryError> {
-        if self.nyx_rpc_urls.iter().all(|u| u.trim().is_empty()) {
-            return Err(super::DiscoveryError::Config(
-                "at least one nyx_rpc_urls entry is required".to_string(),
-            ));
-        }
+        self.epoch_rules().validate()?;
         if self.node_status_urls.iter().all(|u| u.trim().is_empty()) {
             return Err(super::DiscoveryError::Config(
                 "at least one node_status_urls entry is required".to_string(),
-            ));
-        }
-        if self.epoch_blocks == 0 {
-            return Err(super::DiscoveryError::Config(
-                "epoch_blocks must be >= 1".to_string(),
             ));
         }
         if !(0.0..=1.0).contains(&self.min_performance_score) {
@@ -92,6 +77,15 @@ impl DiscoveryConfig {
             ));
         }
         Ok(())
+    }
+
+    /// How epochs are counted, in the form that relays use as well.
+    pub fn epoch_rules(&self) -> EpochRules {
+        EpochRules {
+            nyx_rpc_urls: self.nyx_rpc_urls.clone(),
+            epoch_blocks: self.epoch_blocks,
+            grace_blocks: self.grace_blocks,
+        }
     }
 
     pub(super) fn min_score_millionths(&self) -> u128 {

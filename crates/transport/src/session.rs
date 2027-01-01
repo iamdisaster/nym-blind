@@ -24,8 +24,8 @@ use wire::{
 
 use crate::arq::{PiggybackMeta, RecvInsertStatus, RecvReorderBuffer, RttEstimator, SendWindow};
 use crate::config::TransportConfig;
+use crate::epochs::TopologiesRx;
 use crate::error::TransportError;
-use crate::topology::EpochTopology;
 
 const PRIMARY_STREAM_ID: u32 = 0;
 const MAX_RECENT_UNTRACKED_SENDS: usize = 128;
@@ -615,7 +615,7 @@ pub(crate) struct SessionSpawnParams {
     pub local_peer_id: PeerId,
     pub remote_peer_id: PeerId,
     pub session_id: [u8; 16],
-    pub topology: EpochTopology,
+    pub topologies: TopologiesRx,
     pub noise: NoiseSession,
     pub tx_paths: Vec<RemoteTxPath>,
     pub rx_paths: Vec<OpenedRxPath>,
@@ -724,7 +724,7 @@ pub(crate) fn spawn_session(params: SessionSpawnParams) -> BlindStream {
         local_peer_id: params.local_peer_id,
         remote_peer_id: params.remote_peer_id,
         session_id: params.session_id,
-        topology: params.topology,
+        topologies: params.topologies,
         noise: params.noise,
         tx_paths,
         rx_paths,
@@ -804,7 +804,7 @@ struct SessionEngine {
     local_peer_id: PeerId,
     remote_peer_id: PeerId,
     session_id: [u8; 16],
-    topology: EpochTopology,
+    topologies: TopologiesRx,
     noise: NoiseSession,
     tx_paths: Vec<TxPathState>,
     rx_paths: Vec<RxPathState>,
@@ -1458,7 +1458,11 @@ impl SessionEngine {
             .map(|p| p.spec.relay_id)
             .chain(self.rx_paths.iter().map(|p| p.spec.relay_id))
             .collect();
-        self.topology.len() > used.len()
+        self.relay_count() > used.len()
+    }
+
+    fn relay_count(&self) -> usize {
+        self.topologies.borrow().primary().len()
     }
 
     fn initiate_oldest_rx_rotation(&mut self, now: Instant, is_failover: bool) {
@@ -1564,7 +1568,7 @@ impl SessionEngine {
             .tx_paths
             .iter()
             .any(|tx| tx.spec.relay_id == opened.spec.relay_id);
-        if self.topology.len() >= 4 && overlaps_tx {
+        if self.relay_count() >= 4 && overlaps_tx {
             self.close_single_rx_channel(&opened).await;
             self.request_rx_replacement(res.replacing_path_id, res.is_failover, now);
             return;
@@ -1600,7 +1604,8 @@ impl SessionEngine {
     }
 
     async fn handle_path_offer(&mut self, path: RelayPathSpec, now: Instant) {
-        let Some(relay_addr) = self.topology.address_of(&path.relay_id).cloned() else {
+        let relay_addr = self.topologies.borrow().address_of(&path.relay_id).cloned();
+        let Some(relay_addr) = relay_addr else {
             warn!(relay = %path.relay_id, "ignoring PathOffer for unknown relay");
             self.enqueue_or_send_control(ControlFrame::PathClosed {
                 path_id: path.path_id,
@@ -1611,7 +1616,7 @@ impl SessionEngine {
 
         // Enforce strict disjoint invariant `(old_tx ∪ new_tx) ∩ (old_rx ∪ new_rx) == ∅`.
         let mut yielded_replacement: Option<(u16, bool)> = None;
-        if self.topology.len() >= 4 {
+        if self.relay_count() >= 4 {
             if let Some(rx_pos) = self
                 .rx_paths
                 .iter()

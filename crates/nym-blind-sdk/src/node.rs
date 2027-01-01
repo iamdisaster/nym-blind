@@ -12,7 +12,7 @@ use mixnet_adapter::{
 use rand::rngs::OsRng;
 use transport::{
     ActiveRelaySnapshot, BlindEndpoint, BlindStream, EpochTopology, RecoveryProfile,
-    RelayDescriptor, SignedTopologyManifest, TransportConfig,
+    RelayDescriptor, SignedTopologyManifest, Topologies, TransportConfig,
 };
 use wire::TrafficProfile;
 
@@ -341,8 +341,14 @@ impl BlindNode {
     }
 
     /// Active verified [`EpochTopology`].
-    pub fn topology(&self) -> &EpochTopology {
+    pub fn topology(&self) -> EpochTopology {
         self.endpoint.topology()
+    }
+
+    /// Move to other topologies, usually those of the next epoch. Open streams go on, and a
+    /// listener can be reached in the new epoch from then on.
+    pub fn set_topologies(&self, topologies: Topologies) {
+        self.endpoint.set_topologies(topologies);
     }
 
     /// Active [`NymMixnetMode`] (`nym-default` or `nym-development`).
@@ -406,12 +412,12 @@ impl BlindListener {
         self.inner.local_peer_id()
     }
 
-    /// Active epoch-blinded [`BlindedPeerId`] registered on the `k = 3` HRW intro relays.
+    /// Epoch-blinded [`BlindedPeerId`] of the epoch in which the listener started.
     pub fn blinded_peer_id(&self) -> BlindedPeerId {
         self.inner.blinded_peer_id()
     }
 
-    /// The `k = 3` deterministic HRW rendezvous relays serving this listener in the current epoch.
+    /// The `k = 3` deterministic HRW rendezvous relays of the epoch in which the listener started.
     pub fn rendezvous_relays(&self) -> &[RelayDescriptor] {
         self.inner.rendezvous_relays()
     }

@@ -142,7 +142,7 @@ The [architecture overview](../../nym-blind.md) explains how they work together.
 
 A topology is required. `build()` verifies it and connects to Nym.
 
-`BlindNode` then offers `peer_id`, `topology`, `nym_mode`, `recovery_profile`, `listen`, `dial`, `dial_with_profile`, `dial_mux` and `shutdown`. Call `shutdown` at the end, so that channels close on the relays and the Nym clients disconnect properly.
+`BlindNode` then offers `peer_id`, `topology`, `set_topologies`, `nym_mode`, `recovery_profile`, `listen`, `dial`, `dial_with_profile`, `dial_mux` and `shutdown`. `set_topologies` [changes the relays](../transport/transport.md#changing-topology-while-connected) without closing anything. Call `shutdown` at the end, so that channels close on the relays and the Nym clients disconnect properly.
 
 ## Identities and key files
 
@@ -388,7 +388,15 @@ async fn discover() -> Result<BlindNode, SdkError> {
 
 `discover_unsigned_topology_report` also returns the result when there are fewer than `min_relays`, with the reason for each announced relay that is not used. `format_announce_line` and `parse_nym_blind_announcement` handle the announcement. The functions ending in `_with` take your own HTTP client.
 
-Within an epoch the result does not change, so you can keep it. Reading all descriptions takes about 3.5 MB. `resolve_epochs` is enough to find out whether a new epoch has begun.
+Within an epoch the result does not change, so you can keep it. Reading all descriptions takes about 3.5 MB. `resolve_epochs` is enough to find out whether a new epoch has begun, and `next_check` says when to ask again.
+
+A program that runs for longer than an epoch has to follow. When `resolve_epochs` gives a new epoch, run the discovery again and hand the result to the node:
+
+```rust,ignore
+node.set_topologies(Topologies::new(found.primary, found.grace, Some(grace_ends))?);
+```
+
+There is no hurry, because relays accept the previous epoch for 14,400 blocks. Wait for a random time, so that not all peers ask the servers at once. Relays follow by themselves when they are started with [`--nym-node`](../relay/relay.md#on-a-nym-node).
 
 Requests go directly to the public Nym and Nyx servers, **not** through the mixnet. Those servers see your IP address. You also trust them: a wrong answer leads to a wrong topology. If you set several RPC servers, those that answer must agree. Stake makes it expensive to run many relays, not impossible.
 

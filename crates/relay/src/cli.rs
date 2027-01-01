@@ -16,8 +16,12 @@ use rand::RngCore;
 use serde::Deserialize;
 use tracing::info;
 
+use crate::epoch::{
+    follow_epochs, resolve_epochs, DiscoveryHttp, EpochRules, ReqwestDiscoveryHttp,
+    ResolvedEpochPair, DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS, DEFAULT_NYX_RPC_URL,
+};
 use crate::node::{read_stored_relay_id, resolve_persistent_relay_id};
-use crate::BlindRelayNode;
+use crate::{BlindRelayNode, RelayEpochs};
 
 /// CLI value enum for `--nym-mode <nym-default|nym-development>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -45,6 +49,26 @@ pub struct RelayArgs {
     /// Load relay settings from a JSON config file.
     #[arg(long = "from-config")]
     pub from_config: Option<PathBuf>,
+    /// Identity key of your Nym node, in base58. The relay takes its RelayId from it, keeps its
+    /// Nym address, and changes the epoch by itself together with everybody else.
+    #[arg(
+        long = "nym-node",
+        value_name = "IDENTITY KEY",
+        conflicts_with_all = [
+            "topology", "unsigned_topology", "grace_topology", "grace_unsigned_topology",
+            "grace_epoch_id", "grace_epoch_seed", "grace_until", "relay_id", "epoch_id", "epoch_seed",
+        ]
+    )]
+    pub nym_node: Option<String>,
+    /// Nyx RPC server for the epoch, with `--nym-node` (repeatable). Those that answer must agree.
+    #[arg(long = "nyx-rpc", value_name = "URL", default_value = DEFAULT_NYX_RPC_URL)]
+    pub nyx_rpc: Vec<String>,
+    /// Blocks in one epoch, with `--nym-node`. Must be the same for everybody.
+    #[arg(long, default_value_t = DEFAULT_EPOCH_BLOCKS)]
+    pub epoch_blocks: u64,
+    /// Blocks after a change in which the previous epoch also counts, with `--nym-node`.
+    #[arg(long, default_value_t = DEFAULT_GRACE_BLOCKS)]
+    pub grace_blocks: u64,
     /// Optional M-of-N signed epoch topology manifest JSON to synchronize `epoch_id`,
     /// `epoch_seed`, and PoW parameters automatically across operators.
     #[arg(long)]
@@ -123,6 +147,9 @@ struct RelayFileConfig {
     /// `nym-default` or `nym-development`.
     #[serde(default, alias = "nym_mode")]
     mode: Option<String>,
+    /// Base58 identity key of the Nym node that this relay belongs to.
+    #[serde(default)]
+    nym_node: Option<String>,
     /// Optional path to M-of-N signed `topology.json`.
     #[serde(default)]
     topology: Option<String>,
@@ -576,7 +603,26 @@ pub fn prepare_relay(
     args.relay_id = blank_to_none(args.relay_id).or_else(|| blank_to_none(file.relay_id));
     let explicit_epoch_id = args.epoch_id.or(file.epoch_id);
     let explicit_epoch_seed =
-        blank_to_none(args.epoch_seed).or_else(|| blank_to_none(file.epoch_seed));
+        blank_to_none(args.epoch_seed.take()).or_else(|| blank_to_none(file.epoch_seed));
+    args.nym_node = blank_to_none(args.nym_node).or_else(|| blank_to_none(file.nym_node));
+    if let Some(ref key) = args.nym_node {
+        let by_hand = args.topology.is_some()
+            || args.unsigned_topology.is_some()
+            || args.grace_topology.is_some()
+            || args.grace_unsigned_topology.is_some()
+            || args.grace_epoch_id.is_some()
+            || args.relay_id.is_some()
+            || explicit_epoch_id.is_some()
+            || explicit_epoch_seed.is_some();
+        if by_hand {
+            return Err(
+                "nym_node takes the RelayId and the epoch from the Nyx chain, so leave out relay_id, epoch and topology"
+                    .to_string(),
+            );
+        }
+        args.relay_id = Some(relay_id_of_nym_node(key)?.to_string());
+        args.epoch_rules().validate().map_err(|e| e.to_string())?;
+    }
     let explicit_pow_bits = args.pow_base_bits.or(file.pow_base_bits);
     args.gateway = blank_to_none(args.gateway).or_else(|| blank_to_none(file.gateway));
     args.max_channels = Some(args.max_channels.or(file.max_channels).unwrap_or(4096));
@@ -641,6 +687,8 @@ pub fn prepare_relay(
 
     let identity = match blank_to_none(args.identity).or_else(|| blank_to_none(file.identity)) {
         Some(raw) => parse_identity(&raw)?,
+        // The address stands in the description of the node, so it has to stay the same.
+        None if args.nym_node.is_some() => "persistent",
         None => "ephemeral",
     };
     let storage_dir = args
@@ -685,6 +733,42 @@ pub fn prepare_relay(
     Ok((args, mode))
 }
 
+impl RelayArgs {
+    fn epoch_rules(&self) -> EpochRules {
+        EpochRules {
+            nyx_rpc_urls: self.nyx_rpc.clone(),
+            epoch_blocks: self.epoch_blocks,
+            grace_blocks: self.grace_blocks,
+        }
+    }
+}
+
+/// The `RelayId` of a relay that belongs to a Nym node is the identity key of that node.
+fn relay_id_of_nym_node(identity_key: &str) -> Result<RelayId, String> {
+    bs58::decode(identity_key)
+        .into_vec()
+        .ok()
+        .and_then(|key| <[u8; 32]>::try_from(key).ok())
+        .map(RelayId::from_bytes)
+        .ok_or_else(|| {
+            format!("'{identity_key}' is not the identity key of a Nym node (32 bytes in base58)")
+        })
+}
+
+/// Read the epoch before the start. Without it a relay is of no use, so this goes on until
+/// the chain answers.
+async fn first_epochs(rules: &EpochRules, http: &dyn DiscoveryHttp) -> ResolvedEpochPair {
+    loop {
+        match resolve_epochs(rules, http).await {
+            Ok(epochs) => return epochs,
+            Err(err) => {
+                eprintln!("Cannot read the epoch from the Nyx chain, trying again: {err}");
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        }
+    }
+}
+
 fn decode_32_hex(input: &str, field: &str) -> Result<[u8; 32], String> {
     let bytes = hex::decode(input.trim()).map_err(|e| format!("invalid hex for {field}: {e}"))?;
     bytes
@@ -716,7 +800,26 @@ pub async fn wait_shutdown_signal() {
 }
 
 /// Connect the relay, print `READY`, and run until a shutdown signal.
-pub async fn cmd_relay(args: RelayArgs, nym_mode: NymMixnetMode) -> Result<(), String> {
+pub async fn cmd_relay(mut args: RelayArgs, nym_mode: NymMixnetMode) -> Result<(), String> {
+    let rules = args.epoch_rules();
+    let http = ReqwestDiscoveryHttp::new().map_err(|e| e.to_string())?;
+    let chain = match args.nym_node {
+        Some(_) => tokio::select! {
+            epochs = first_epochs(&rules, &http) => Some(epochs),
+            () = wait_shutdown_signal() => return Ok(()),
+        },
+        None => None,
+    };
+    if let Some(ref chain) = chain {
+        let now = RelayEpochs::from_chain(chain, &rules);
+        args.epoch_id = Some(now.epoch_id);
+        args.epoch_seed = Some(hex::encode(now.epoch_seed.as_bytes()));
+        args.grace_epoch_id = now.grace.map(|grace| grace.epoch_id);
+        args.grace_epoch_seed = now
+            .grace
+            .map(|grace| hex::encode(grace.epoch_seed.as_bytes()));
+        args.grace_until = now.grace.and_then(|grace| grace.expires_at_unix_secs);
+    }
     let verified_topo = if let Some(path) = args.topology.as_deref() {
         Some(load_and_verify_relay_topology(
             path,
@@ -825,11 +928,32 @@ pub async fn cmd_relay(args: RelayArgs, nym_mode: NymMixnetMode) -> Result<(), S
         hex::encode(relay_node.epoch_seed().as_bytes())
     );
     println!("  Topology   : --relay {}={addr}", relay_node.relay_id());
-    println!("  Announce   : nym-blind announce-line --nym-address {addr}");
+    if chain.is_some() {
+        println!(
+            "  Announce   : nym-blind:{}={addr}",
+            relay_node.epoch_id() + 1
+        );
+    }
     println!("READY");
     let _ = std::io::stdout().flush();
 
-    wait_shutdown_signal().await;
+    let follow = async {
+        match chain {
+            Some(chain) => {
+                follow_epochs(&rules, &http, chain, |epochs| {
+                    relay_node.set_epochs(RelayEpochs::from_chain(epochs, &rules));
+                    println!("Epoch {} has begun", epochs.primary.epoch_id);
+                    let _ = std::io::stdout().flush();
+                })
+                .await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = follow => {}
+        () = wait_shutdown_signal() => {}
+    }
     info!("Shutdown signal received; shutting down blind relay");
     let stats = relay_node.shutdown().await;
     println!("Blind Relay stopped cleanly:");
@@ -888,6 +1012,35 @@ mod tests {
         assert_eq!(resolved.max_channels, Some(32));
         assert_eq!(resolved.identity.as_deref(), Some("ephemeral"));
         assert_eq!(resolved.storage_dir, None);
+    }
+
+    #[test]
+    fn a_nym_node_gives_the_relay_id_and_a_lasting_address() {
+        let key = bs58::encode([7u8; 32]).into_string();
+        let args = |json: &str, name: &str| {
+            let path = write_config(name, json);
+            RelayArgs {
+                nyx_rpc: vec![DEFAULT_NYX_RPC_URL.to_string()],
+                epoch_blocks: DEFAULT_EPOCH_BLOCKS,
+                storage_dir: None,
+                ..empty_args(Some(path))
+            }
+        };
+        let good = args(
+            &format!(r#"{{"nym_node": "{key}"}}"#),
+            "blind_relay_nym_node.json",
+        );
+        let resolved = match prepare_relay(good, None) {
+            Ok((resolved, _)) => resolved,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(resolved.relay_id, Some("07".repeat(32)));
+        assert_eq!(resolved.identity.as_deref(), Some("persistent"));
+
+        let both = format!(r#"{{"nym_node": "{key}", "epoch_id": 3}}"#);
+        assert!(prepare_relay(args(&both, "blind_relay_nym_node_epoch.json"), None).is_err());
+        let wrong = r#"{"nym_node": "not-a-key"}"#;
+        assert!(prepare_relay(args(wrong, "blind_relay_nym_node_bad.json"), None).is_err());
     }
 
     #[test]

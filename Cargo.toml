@@ -33,6 +33,7 @@ nym-sdk = { version = "4.0.0", default-features = false, features = ["tls-ring"]
 
 # Cryptography
 blake3 = "1.8"
+bs58 = "0.5"
 chacha20poly1305 = "0.10"
 curve25519-dalek = { version = "4.1", features = ["zeroize", "digest"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core", "hazmat", "zeroize"] }

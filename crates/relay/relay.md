@@ -7,6 +7,7 @@ The blind relay: a node that passes encrypted frames from one peer to another wi
 - [What a relay knows](#what-a-relay-knows)
 - [Quick start](#quick-start)
 - [Running a real relay](#running-a-real-relay)
+- [On a Nym node](#on-a-nym-node)
 - [Joining a topology](#joining-a-topology)
 - [Changing epoch](#changing-epoch)
 - [Options](#options)
@@ -58,13 +59,11 @@ Blind Relay started on live Nym mixnet (strictly blind):
   Epoch      : 1
   EpochSeed  : 1111111111111111111111111111111111111111111111111111111111111111
   Topology   : --relay <64 hex>=<nym address>
-  Announce   : nym-blind announce-line --nym-address <nym address>
 READY
 ```
 
 - `READY` on its own line means that the relay accepts traffic. Scripts can wait for it.
 - `Topology` is ready to paste into `nym-blind sign-topology`.
-- `Announce` is the command that prints the announcement for the description of a Nym node, used by the experimental [discovery](../nym-blind-sdk/sdk.md#discovery). The relay then needs the identity key of that node as its `--relay-id`, in hex.
 
 Stop it with Ctrl-C or SIGTERM. It prints a line of statistics on exit.
 
@@ -108,6 +107,40 @@ In `nym-default`, a relay sends at least 1.1 Mbit/s **all the time**, about 12 G
 
 Keep the system clock correct. Proof-of-work challenges change every 60 seconds and are derived from the clock; the relay accepts the current, the previous and the next one.
 
+## On a Nym node
+
+If you run a Nym node, peers can find your relay without a topology file, through the experimental [discovery](../nym-blind-sdk/sdk.md#discovery). You need one option, the identity key of the node in base58:
+
+```bash
+./target/release/blind_relay \
+  --nym-node <identity key of your Nym node> \
+  --storage-dir /var/lib/blind-relay
+```
+
+The relay then prints one more line:
+
+```text
+  Announce   : nym-blind:<epoch>=<nym address>
+```
+
+1. Add this line to `details` in the description of your Nym node, `~/.nym/nym-nodes/<node id>/data/description.toml`. Other text may stand before and after it.
+2. Restart the Nym node.
+
+That is all. The line counts from the next epoch on and stays valid. After a restart, the relay prints it with a later epoch, but the first one is still right as long as the address is the same.
+
+With `--nym-node`, the relay:
+
+- takes the identity key as its `RelayId`,
+- keeps its Nym address, as with `--identity persistent`,
+- reads the epoch from the Nyx chain, and waits with the start until the chain answers,
+- moves to each new epoch by itself, and accepts the previous one for another day. Open channels stay open.
+
+If the chain does not answer later on, the relay keeps its epoch and asks again every 30 seconds.
+
+The relay can run on another machine than the Nym node. It does not need the private key of the node. Peers use it only if the node has enough stake and a good score; see [who takes part](../nym-blind-sdk/sdk.md#discovery).
+
+`--nym-node` does not go together with a topology, `--relay-id` or the epoch options.
+
 ## Joining a topology
 
 All relays and peers must use the same epoch id and epoch seed. A topology, on the other hand, needs the address of each relay, which is known only once the relay has started. Therefore:
@@ -131,7 +164,7 @@ With a topology, the relay:
 
 ## Changing epoch
 
-A relay can serve two epochs at the same time, so peers do not all have to switch at the same moment:
+With [`--nym-node`](#on-a-nym-node), this happens by itself. With a topology, you restart the relay. It can serve two epochs at the same time, so peers do not all have to switch at the same moment:
 
 ```bash
 ./target/release/blind_relay ... \
@@ -149,6 +182,10 @@ Instead of a file you can give `--grace-epoch-id` together with `--grace-epoch-s
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--from-config <file>` | | Read a [config file](#config-file) |
+| `--nym-node <key>` | | Identity key of your [Nym node](#on-a-nym-node), in base58 |
+| `--nyx-rpc <url>` | `https://rpc.nymtech.net` | With `--nym-node`: server to read the epoch from; repeatable, and all that answer must agree |
+| `--epoch-blocks <n>` | 100000 | With `--nym-node`: length of an epoch. Must be the same for everybody |
+| `--grace-blocks <n>` | 14400 | With `--nym-node`: how long the previous epoch also counts |
 | `--topology <file>` | | Signed topology |
 | `--unsigned-topology <file>` | | Unsigned topology; not together with `--topology` |
 | `--trust-authority <hex>` | | Authority key you trust; repeatable |
@@ -161,7 +198,7 @@ Instead of a file you can give `--grace-epoch-id` together with `--grace-epoch-s
 | `--epoch-seed <hex>` | `11…11` | Seed without a topology |
 | `--relay-id <hex>` | Random, or the stored one | Id of this relay |
 | `--force-relay-id` | | Replace the stored id |
-| `--identity ephemeral\|persistent` | `ephemeral` | Keep the Nym address or not |
+| `--identity ephemeral\|persistent` | `ephemeral`; `persistent` with `--nym-node` | Keep the Nym address or not |
 | `--storage-dir <dir>` | `blind_relay_data` | Folder for `persistent`; an error with `ephemeral` |
 | `--gateway <id>` | Automatic | Nym gateway |
 | `--rotate-gateway` | | Allow a stored gateway to change |
@@ -193,7 +230,7 @@ The log level is `warn`. `RUST_LOG` overrides it.
 ./target/release/blind_relay --from-config relay.json
 ```
 
-- The keys are the option names with `_` instead of `-`. Two differ: `mode` (or `nym_mode`) and `trust_authorities`.
+- The keys are the option names with `_` instead of `-`. Two differ: `mode` (or `nym_mode`) and `trust_authorities`. `--nyx-rpc`, `--epoch-blocks` and `--grace-blocks` work only on the command line.
 - Options on the command line win over the file.
 - Unknown keys are errors, so a typing mistake does not go unnoticed.
 - An empty `gateway`, `relay_id` or `epoch_seed` means "not set".
@@ -293,6 +330,8 @@ async fn main() -> Result<(), mixnet_adapter::MixnetError> {
 
 If you leave out `epoch_seed`, the builder makes up a **random** one. The program uses the fixed test value instead. Read the seed in use with `epoch_seed()`.
 
+A running relay changes epoch with `set_epochs(RelayEpochs { .. })`. The module `epoch` reads the epoch from the Nyx chain: `resolve_epochs` once, `follow_epochs` for as long as the relay runs.
+
 For full control, pass a `RelayConfig` with `relay_config(...)`. For tests, run the service on any backend with `BlindRelay::spawn(config, endpoint)`; the [transport example](../transport/transport.md#example) does this on the loopback mixnet.
 
 ## Troubleshooting
@@ -304,6 +343,8 @@ For full control, pass a `RelayConfig` with `relay_config(...)`. For tests, run 
 | `does not match signed topology address` | The relay got a different address than the one listed. Same remedy |
 | `already holds RelayId` | The folder belongs to another relay id. Use the right folder, or `--force-relay-id` |
 | `already pinned to gateway` | Keep the old gateway, or use `--rotate-gateway` and update the topology |
+| `Cannot read the epoch from the Nyx chain` | The server does not answer or is behind. The relay goes on trying; `--nyx-rpc` names another one |
+| `is not the identity key of a Nym node` | `--nym-node` takes the identity key in base58, as the Nym explorer shows it |
 | `storage_dir requires identity 'persistent'` | Add `--identity persistent` |
 | `unknown field` when reading a topology | A signed file was given to `--unsigned-topology` |
 | `pow_rejected_invalid` keeps growing | The clock of the relay or of the peers is wrong, or the seeds differ |

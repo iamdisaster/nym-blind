@@ -16,7 +16,7 @@ use wire::{
     WIRE_PROTOCOL_VERSION,
 };
 
-use crate::{BlindRelay, GraceEpoch, RelayConfig};
+use crate::{BlindRelay, GraceEpoch, RelayConfig, RelayEpochs};
 
 const PRIMARY_EPOCH: u64 = 2;
 const GRACE_EPOCH: u64 = 1;
@@ -607,4 +607,96 @@ fn accepted_seed_for_epoch_returns_primary_and_active_grace() {
     // Validate config-level activity instead and rely on packet tests for relay helper.
     assert!(cfg.active_grace_epoch(49).is_some());
     assert!(cfg.active_grace_epoch(50).is_none());
+}
+
+/// A relay that runs moves to the next epoch without cutting anybody off.
+#[tokio::test]
+async fn a_running_relay_changes_epoch_and_keeps_open_channels() {
+    let (old, new) = (
+        EpochSeed::from_bytes([0x22; 32]),
+        EpochSeed::from_bytes([0x33; 32]),
+    );
+    let mixnet = LoopbackMixnet::new();
+    let relay_id = RelayId::from_bytes([0xA1; 32]);
+    let endpoint = mixnet.spawn_relay_endpoint(relay_id).await.expect("relay");
+    let relay = BlindRelay::spawn(RelayConfig::new(relay_id, 2, old), endpoint);
+    let client = mixnet.spawn_client(None).await.expect("client");
+    let peer = IdentityKeypair::generate(&mut OsRng);
+    let ask = |msg: RelayMessage, surbs: u16| {
+        let (client, address) = (Arc::clone(&client), relay.relay_address());
+        async move {
+            let encoded = msg.encode().expect("encode");
+            client
+                .send_anonymous(&address, encoded, surbs)
+                .await
+                .expect("send");
+            let raw = tokio::time::timeout(Duration::from_secs(2), client.recv())
+                .await
+                .expect("answer in time")
+                .expect("answer");
+            RelayMessage::decode(&raw).expect("decode")
+        }
+    };
+    let pow = |seed: &EpochSeed, binding: &[u8]| {
+        let challenge = derive_pow_challenge(&relay_id, seed, now_bucket());
+        solve_pow(&challenge, binding, 8, 5_000_000).expect("pow")
+    };
+    let intro = |epoch_id: u64, seed: &EpochSeed| {
+        let blinded = peer.derive_blinded(epoch_id, seed).expect("blinded");
+        let id = blinded.blinded_peer_id();
+        RelayMessage::OpenIntro {
+            blinded_peer_id: id,
+            epoch_id,
+            ttl_secs: 120,
+            pow: pow(seed, &open_intro_pow_binding(&id, epoch_id, 120)),
+            signature: blinded
+                .sign(&open_intro_signing_bytes(&id, epoch_id, 120))
+                .expect("signature"),
+        }
+    };
+    let accepted = |answer: RelayMessage| match answer {
+        RelayMessage::OpenIntroAck { accepted, .. }
+        | RelayMessage::OpenChannelAck { accepted, .. } => accepted,
+        other => panic!("unexpected answer {other:?}"),
+    };
+
+    let token = RendezvousToken::random(&mut OsRng);
+    let commit = close_channel_commit(&[7; 32]);
+    let open = RelayMessage::OpenChannel {
+        token,
+        close_commit: commit,
+        ttl_secs: 120,
+        pow: pow(&old, &open_channel_pow_binding(&token, &commit, 120)),
+    };
+    assert!(accepted(ask(open, 4).await));
+    assert!(!accepted(ask(intro(3, &new), 2).await), "not begun yet");
+
+    relay.set_epochs(RelayEpochs {
+        epoch_id: 3,
+        epoch_seed: new,
+        grace: Some(GraceEpoch {
+            epoch_id: 2,
+            epoch_seed: old,
+            expires_at_unix_secs: None,
+        }),
+    });
+    assert!(accepted(ask(intro(3, &new), 2).await));
+    assert!(accepted(ask(intro(2, &old), 2).await), "still counts");
+    let frame = FixedWireFrame::pack_handshake(b"still here", &mut OsRng).expect("frame");
+    match ask(RelayMessage::ForwardCell { token, frame }, 0).await {
+        RelayMessage::ForwardCell { token: got, .. } => assert_eq!(got, token),
+        other => panic!("the channel of the old epoch is gone: {other:?}"),
+    }
+
+    relay.set_epochs(RelayEpochs {
+        epoch_id: 3,
+        epoch_seed: new,
+        grace: None,
+    });
+    assert!(
+        !accepted(ask(intro(2, &old), 2).await),
+        "counted long enough"
+    );
+    assert_eq!(relay.epochs().epoch_id, 3);
+    assert_eq!(relay.shutdown().await.active_channels, 1);
 }

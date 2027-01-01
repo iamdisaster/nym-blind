@@ -21,7 +21,7 @@ use wire::{
     RelayRejectReason, MAX_WAKE_POLL_BATCH,
 };
 
-use crate::config::RelayConfig;
+use crate::config::{RelayConfig, RelayEpochs};
 use crate::wake_store::{WakeRingBuffer, WakeStoreConfig, WakeStoreStats};
 
 /// Hard cap on tracked `PollWakeCapsules` replay nonces in RAM (anti-DoS bound).
@@ -105,6 +105,7 @@ pub struct BlindRelayHandle {
     relay_id: RelayId,
     relay_address: MixnetAddress,
     shutdown_tx: watch::Sender<bool>,
+    epochs_tx: watch::Sender<RelayEpochs>,
     stats_rx: watch::Receiver<RelayStats>,
     join_handle: JoinHandle<RelayStats>,
 }
@@ -125,6 +126,16 @@ impl BlindRelayHandle {
         self.stats_rx.borrow().clone()
     }
 
+    /// The epochs that the relay accepts now.
+    pub fn epochs(&self) -> RelayEpochs {
+        *self.epochs_tx.borrow()
+    }
+
+    /// Move the running relay to other epochs. Open channels and slots stay.
+    pub fn set_epochs(&self, epochs: RelayEpochs) {
+        self.epochs_tx.send_replace(epochs);
+    }
+
     /// Signal graceful shutdown without waiting for task termination.
     pub fn signal_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -136,6 +147,13 @@ impl BlindRelayHandle {
         let fallback = self.stats_rx.borrow().clone();
         self.join_handle.await.unwrap_or(fallback)
     }
+}
+
+/// The next change of epochs. Without a sender there is none.
+async fn next_epochs(rx: &mut Option<watch::Receiver<RelayEpochs>>) -> Option<RelayEpochs> {
+    let rx = rx.as_mut()?;
+    rx.changed().await.ok()?;
+    Some(*rx.borrow_and_update())
 }
 
 impl BlindRelay {
@@ -164,18 +182,23 @@ impl BlindRelay {
     pub fn spawn(config: RelayConfig, endpoint: Arc<dyn BlindRelayEndpoint>) -> BlindRelayHandle {
         let relay_id = config.relay_id;
         let relay_address = endpoint.relay_address();
+        let (epochs_tx, epochs_rx) = watch::channel(config.epochs());
         let relay = Self::new(config, endpoint);
         let initial_stats = relay.stats();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (stats_tx, stats_rx) = watch::channel(initial_stats);
 
-        let join_handle =
-            tokio::spawn(async move { relay.run_with_stats(shutdown_rx, Some(stats_tx)).await });
+        let join_handle = tokio::spawn(async move {
+            relay
+                .run_with_stats(shutdown_rx, Some(stats_tx), Some(epochs_rx))
+                .await
+        });
 
         BlindRelayHandle {
             relay_id,
             relay_address,
             shutdown_tx,
+            epochs_tx,
             stats_rx,
             join_handle,
         }
@@ -253,13 +276,14 @@ impl BlindRelay {
 
     /// Run the blind relay loop until `shutdown` triggers or the endpoint closes.
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> RelayStats {
-        self.run_with_stats(shutdown, None).await
+        self.run_with_stats(shutdown, None, None).await
     }
 
     async fn run_with_stats(
         mut self,
         mut shutdown: watch::Receiver<bool>,
         stats_tx: Option<watch::Sender<RelayStats>>,
+        mut epochs_rx: Option<watch::Receiver<RelayEpochs>>,
     ) -> RelayStats {
         let mut sweep_ticker =
             tokio::time::interval(self.config.sweep_interval.max(Duration::from_millis(50)));
@@ -273,6 +297,7 @@ impl BlindRelay {
                         break;
                     }
                 }
+                Some(epochs) = next_epochs(&mut epochs_rx) => self.set_epochs(epochs),
                 _ = sweep_ticker.tick() => {
                     self.sweep_expired();
                     if let Some(ref tx) = stats_tx {
@@ -297,6 +322,14 @@ impl BlindRelay {
         }
 
         self.stats()
+    }
+
+    /// Accept other epochs from now on. Channels do not belong to an epoch, and the slots of
+    /// the previous one end with their lease.
+    fn set_epochs(&mut self, epochs: RelayEpochs) {
+        self.config.epoch_id = epochs.epoch_id;
+        self.config.epoch_seed = epochs.epoch_seed;
+        self.config.grace_epoch = epochs.grace;
     }
 
     /// Decode and process a single anonymous inbound packet.

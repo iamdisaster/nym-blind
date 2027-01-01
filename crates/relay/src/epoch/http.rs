@@ -1,17 +1,17 @@
-//! HTTP abstraction so discovery can run against live endpoints or offline fixtures.
+//! HTTP, either against the real servers or from fixtures in tests.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::DiscoveryError;
+use super::EpochError;
 
-/// Minimal GET client used by epoch resolution and node discovery.
+/// Minimal GET client, for the epoch and for the discovery of relays.
 #[async_trait]
 pub trait DiscoveryHttp: Send + Sync {
     /// Fetch `url` and return the response body as UTF-8 text.
-    async fn get_text(&self, url: &str) -> Result<String, DiscoveryError>;
+    async fn get_text(&self, url: &str) -> Result<String, EpochError>;
 }
 
 /// Production [`DiscoveryHttp`] backed by `reqwest` (already present in the workspace lockfile).
@@ -22,12 +22,12 @@ pub struct ReqwestDiscoveryHttp {
 
 impl ReqwestDiscoveryHttp {
     /// Build a client. A server that stalls is asked again after 15 seconds.
-    pub fn new() -> Result<Self, DiscoveryError> {
+    pub fn new() -> Result<Self, EpochError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent("nym-blind-discovery/1.0")
             .build()
-            .map_err(|e| DiscoveryError::Http(format!("failed building HTTP client: {e}")))?;
+            .map_err(|e| EpochError::Http(format!("failed building HTTP client: {e}")))?;
         Ok(Self { client })
     }
 }
@@ -59,7 +59,7 @@ impl ReqwestDiscoveryHttp {
 
 #[async_trait]
 impl DiscoveryHttp for ReqwestDiscoveryHttp {
-    async fn get_text(&self, url: &str) -> Result<String, DiscoveryError> {
+    async fn get_text(&self, url: &str) -> Result<String, EpochError> {
         let mut tries = 1;
         loop {
             match self.attempt(url).await {
@@ -71,7 +71,7 @@ impl DiscoveryHttp for ReqwestDiscoveryHttp {
                 Err((_, what)) => {
                     // Contract questions are long; the part before `?` says enough.
                     let place = url.split('?').next().unwrap_or(url);
-                    return Err(DiscoveryError::Http(format!("GET {place} {what}")));
+                    return Err(EpochError::Http(format!("GET {place} {what}")));
                 }
             }
         }
@@ -98,11 +98,11 @@ impl MapDiscoveryHttp {
 
 #[async_trait]
 impl DiscoveryHttp for MapDiscoveryHttp {
-    async fn get_text(&self, url: &str) -> Result<String, DiscoveryError> {
+    async fn get_text(&self, url: &str) -> Result<String, EpochError> {
         self.responses
             .get(url)
             .cloned()
-            .ok_or_else(|| DiscoveryError::Http(format!("no fixture registered for GET {url}")))
+            .ok_or_else(|| EpochError::Http(format!("no fixture registered for GET {url}")))
     }
 }
 
