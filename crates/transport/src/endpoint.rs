@@ -1793,6 +1793,40 @@ impl ListenerSharedState {
     }
 }
 
+/// Register the listener again at its rendezvous relays, in the background: this brings
+/// fresh intro SURBs and starts the lease of each slot again.
+fn spawn_intro_restock(core: &Arc<EndpointCore>, listen_epochs: &[ListenEpoch]) {
+    let core = Arc::clone(core);
+    let listen_epochs = listen_epochs.to_vec();
+    tokio::spawn(async move {
+        let pool_size = core.gateway_pool.pool_size().await.max(1);
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut slot_idx = 0usize;
+        for listen_epoch in listen_epochs {
+            let epoch_id = listen_epoch.topology.epoch_id();
+            // Drop an expired grace epoch before restocking its intro slots.
+            if core.topology_for_epoch(epoch_id).is_none() {
+                continue;
+            }
+            let epoch_seed = listen_epoch.topology.epoch_seed();
+            for relay in listen_epoch.rendezvous {
+                let c = Arc::clone(&core);
+                let topology = listen_epoch.topology.clone();
+                let gw = slot_idx % pool_size;
+                slot_idx = slot_idx.saturating_add(1);
+                join_set.spawn(async move {
+                    if let Ok(bkp) = c.identity.derive_blinded(epoch_id, &epoch_seed) {
+                        if let Err(err) = c.open_intro_slot(&topology, &relay, &bkp, gw).await {
+                            debug!(relay = %relay.relay_id, error = %err, "intro slot renewal failed");
+                        }
+                    }
+                });
+            }
+        }
+        while join_set.join_next().await.is_some() {}
+    });
+}
+
 fn spawn_listener_accept_loop(
     core: Arc<EndpointCore>,
     blinded_kp: BlindedKeypair,
@@ -1844,6 +1878,9 @@ fn spawn_listener_accept_loop(
 
     tokio::spawn(async move {
         let mut last_intro_restock = Instant::now();
+        // At 40 % of the lease, a failed renewal leaves time for a second one.
+        let intro_renewal =
+            Duration::from_secs(u64::from(core.config.channel_ttl_secs).max(1)).mul_f64(0.4);
 
         loop {
             tokio::select! {
@@ -1851,6 +1888,14 @@ fn spawn_listener_accept_loop(
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                }
+                // Renew the slots before their lease ends, also when nobody calls.
+                () = tokio::time::sleep_until(last_intro_restock + intro_renewal) => {
+                    if accept_tx.is_closed() {
+                        break;
+                    }
+                    last_intro_restock = Instant::now();
+                    spawn_intro_restock(&core, &listen_epochs);
                 }
                 incoming = intro_rx.recv() => {
                     let Some((_blinded_target, epoch_id, frame)) = incoming else {
@@ -2061,40 +2106,7 @@ fn spawn_listener_accept_loop(
                     // so multi-connection listeners never exhaust intro SURBs.
                     if last_intro_restock.elapsed() >= Duration::from_secs(15) {
                         last_intro_restock = Instant::now();
-                        let restock_core = Arc::clone(&core);
-                        let restock_epochs = listen_epochs.clone();
-                        tokio::spawn(async move {
-                            let pool_size = restock_core.gateway_pool.pool_size().await.max(1);
-                            let mut join_set = tokio::task::JoinSet::new();
-                            let mut slot_idx = 0usize;
-                            for listen_epoch in restock_epochs {
-                                // Drop an expired grace epoch before restocking its intro slots.
-                                if restock_core
-                                    .topology_for_epoch(listen_epoch.topology.epoch_id())
-                                    .is_none()
-                                {
-                                    continue;
-                                }
-                                let epoch_id = listen_epoch.topology.epoch_id();
-                                let epoch_seed = listen_epoch.topology.epoch_seed();
-                                for relay in listen_epoch.rendezvous {
-                                    let c = Arc::clone(&restock_core);
-                                    let topology = listen_epoch.topology.clone();
-                                    let gw = slot_idx % pool_size;
-                                    slot_idx = slot_idx.saturating_add(1);
-                                    join_set.spawn(async move {
-                                        if let Ok(bkp) =
-                                            c.identity.derive_blinded(epoch_id, &epoch_seed)
-                                        {
-                                            let _ = c
-                                                .open_intro_slot(&topology, &relay, &bkp, gw)
-                                                .await;
-                                        }
-                                    });
-                                }
-                            }
-                            while join_set.join_next().await.is_some() {}
-                        });
+                        spawn_intro_restock(&core, &listen_epochs);
                     }
                 }
             }

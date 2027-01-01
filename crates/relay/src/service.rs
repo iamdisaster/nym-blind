@@ -58,6 +58,8 @@ pub struct RelayStats {
 struct ChannelSlot {
     close_commit: [u8; 32],
     surbs: VecDeque<ReplySurb>,
+    /// Lease length granted at open; every `ReplenishSurbs` starts it again.
+    granted_ttl: Duration,
     expires_at: Instant,
 }
 
@@ -481,6 +483,7 @@ impl BlindRelay {
             ChannelSlot {
                 close_commit,
                 surbs: stored_surbs,
+                granted_ttl,
                 expires_at: now + granted_ttl,
             },
         );
@@ -527,6 +530,8 @@ impl BlindRelay {
                     };
                     slot.surbs.push_back(s);
                 }
+                // The owner refreshes a channel in use; an abandoned one still expires.
+                slot.expires_at = now + slot.granted_ttl;
                 slot.surbs.len().min(usize::from(u16::MAX)) as u16
             }
         } else {

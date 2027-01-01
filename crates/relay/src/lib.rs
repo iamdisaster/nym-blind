@@ -27,3 +27,5 @@ pub use wake_store::{WakeRingBuffer, WakeStoreConfig, WakeStoreStats};
 
 #[cfg(test)]
 mod dual_epoch_tests;
+#[cfg(test)]
+mod lease_tests;
