@@ -291,6 +291,8 @@ impl BlindRelay {
 
         loop {
             tokio::select! {
+                // In this order, so that a new epoch counts for every packet after it.
+                biased;
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         debug!(relay = %self.config.relay_id, "blind relay shutting down");
