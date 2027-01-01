@@ -32,7 +32,7 @@ Version 1.0.0. Before you rely on it, you should know:
 
 - There is no public set of relays. You run your own, or agree on one with others.
 - A connection survives the restart of some of its relays. If all of them go down at once, it ends with an error after about 3 minutes and has to be opened again; `forward` does that by itself. See [When the peer cannot be reached](crates/transport/transport.md#when-the-peer-cannot-be-reached).
-- Finding relays automatically (`discover-topology`) is experimental. It works, but no operator of a Nym node announces a relay yet, so on the live network it finds none.
+- Finding relays without a file is experimental. It works, but no Nym node runs a blind relay yet, so on the live network it finds none. See [Automatic topology](auto-topology.md).
 - Everything crosses a mixnet, so expect to wait: a small request through a tunnel took about 2 seconds in our tests, and much longer on a line with too little upload. See [Requirements](#requirements).
 
 ## Requirements
@@ -99,6 +99,7 @@ Start here:
 | [Architecture](nym-blind.md) | How the parts work together |
 | [CLI guide](crates/nym-blind-cli/cli.md) | All commands |
 | [Relay guide](crates/relay/relay.md) | Running a relay |
+| [Automatic topology](auto-topology.md) | Finding relays without a file, and what operators of Nym nodes do for it |
 | [SDK guide](crates/nym-blind-sdk/sdk.md) | Using it from Rust |
 | [Nym modes](nym-development_vs_nym_default.md) | `nym-default` and `nym-development` |
 

@@ -112,7 +112,7 @@ Keep the system clock correct. Proof-of-work challenges change every 60 seconds 
 
 ## On a Nym node
 
-If you run a Nym node, peers can find your relay without a topology file, through the experimental [discovery](../nym-blind-sdk/sdk.md#discovery). You need one option, the identity key of the node in base58:
+If you run a Nym node, peers can find your relay without a topology file, through the experimental [automatic topology](../../auto-topology.md). You need one option, the identity key of the node in base58:
 
 ```bash
 ./target/release/blind_relay \
@@ -140,7 +140,7 @@ With `--nym-node`, the relay:
 
 If the chain does not answer later on, the relay keeps its epoch and asks again every 30 seconds.
 
-The relay can run on another machine than the Nym node. It does not need the private key of the node. Peers use it only if the node has enough stake and a good score; see [who takes part](../nym-blind-sdk/sdk.md#discovery).
+The relay can run on another machine than the Nym node. It does not need the private key of the node. Peers use it only if the node has enough stake and a good score; see [who takes part](../../auto-topology.md#how-it-works).
 
 `--nym-node` does not go together with a topology, `--relay-id` or the epoch options.
 

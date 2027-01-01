@@ -363,24 +363,18 @@ Relays that all run on your machine do not protect you from yourself as their op
 
 > **Experimental.** No operator of a Nym node announces a relay yet, so on the live network it finds none.
 
-The idea: every peer computes the same topology from public data, without authorities and without a shared file.
-
-1. **Epoch:** taken from the height of the Nyx chain. An epoch lasts 100,000 blocks, about six and a half days. Its seed comes from the hash of its first block.
-2. **Announcements:** the description of a Nym node contains `nym-blind:<first epoch>=<nym address>`. The line counts from that epoch on. Operators name a future one, so every peer has read the line before it counts, and all change together.
-3. **Who takes part:** the chain decides, as it was **at the first block of the epoch**. The node must be bonded, have at least 100,000 NYM of stake and a mean score of at least 90% over the 24 hours before, and only one node counts for each wallet. The past does not change, so the answer is the same for everybody at any time.
-4. **Names:** the `RelayId` is the identity key of the Nym node, also from the chain. An operator cannot choose it, and copying the announcement of somebody else does not replace that relay.
-5. **Grace:** for 14,400 blocks after a change, the previous epoch is returned as well, with the relays it had.
-
-The descriptions are the only part that is not on the chain. Two peers can see a small difference, for example when a server hides one. That does no harm: peers meet at three relays, and a session goes on if the other side also names a relay that is not in the own list.
+Every peer computes the same topology from public data, without authorities and without a shared file. [Automatic topology](../../auto-topology.md) explains how, and what operators of Nym nodes do for it. This section is about the functions.
 
 ```rust,no_run
 use nym_blind_sdk::{discover_unsigned_topology, BlindNode, DiscoveryConfig, SdkError};
 
 async fn discover() -> Result<BlindNode, SdkError> {
-    let found = discover_unsigned_topology(&DiscoveryConfig::default()).await?;
+    let config = DiscoveryConfig::default();
+    let found = discover_unsigned_topology(&config).await?;
+    let grace_until = found.grace_until(&config);
     let mut builder = BlindNode::builder().unsigned_topology(found.primary);
-    if let Some(grace) = found.grace {
-        builder = builder.grace_topology(grace);
+    if let (Some(grace), Some(until)) = (found.grace, grace_until) {
+        builder = builder.grace_topology(grace).grace_expires_at_unix_secs(until);
     }
     builder.build().await
 }
@@ -390,15 +384,25 @@ async fn discover() -> Result<BlindNode, SdkError> {
 
 Within an epoch the result does not change, so you can keep it. Reading all descriptions takes about 3.5 MB. `resolve_epochs` is enough to find out whether a new epoch has begun, and `next_check` says when to ask again.
 
-A program that runs for longer than an epoch has to follow. When `resolve_epochs` gives a new epoch, run the discovery again and hand the result to the node:
+A program that runs for longer than an epoch has to follow. `follow_topologies` looks for the relays of each new epoch and hands them over, so that the node can move to them without closing anything:
 
-```rust,ignore
-node.set_topologies(Topologies::new(found.primary, found.grace, Some(grace_ends))?);
+```rust,no_run
+use nym_blind_sdk::{follow_topologies, BlindNode, DiscoveryConfig, ReqwestDiscoveryHttp, SdkError};
+
+async fn stay_current(node: &BlindNode) -> Result<(), SdkError> {
+    let config = DiscoveryConfig::default();
+    let http = ReqwestDiscoveryHttp::new().map_err(|e| SdkError::Discovery(e.to_string()))?;
+    let in_use = node.topology().epoch_id();
+    follow_topologies(&config, &http, in_use, |next| node.set_topologies(next)).await;
+    Ok(())
+}
 ```
 
-There is no hurry, because relays accept the previous epoch for 14,400 blocks. Wait for a random time, so that not all peers ask the servers at once. Relays follow by themselves when they are started with [`--nym-node`](../relay/relay.md#on-a-nym-node).
+It never returns, so run it next to the rest of your program, for example in a task. It waits a random time after each change, so that not all peers ask the servers at once. There is no hurry, because relays accept the previous epoch for 14,400 blocks. While the servers are silent, or the new epoch has too few relays, it logs a warning and keeps trying.
 
-Requests go directly to the public Nym and Nyx servers, **not** through the mixnet. Those servers see your IP address. You also trust them: a wrong answer leads to a wrong topology. If you set several RPC servers, those that answer must agree. Stake makes it expensive to run many relays, not impossible.
+Relays follow by themselves when they are started with [`--nym-node`](../relay/relay.md#on-a-nym-node).
+
+Requests go directly to the public Nym and Nyx servers, **not** through the mixnet. See [What you have to trust](../../auto-topology.md#what-you-have-to-trust).
 
 ## Errors
 

@@ -249,7 +249,8 @@ For `listen`, `dial`, `expose` and `forward`:
 | --- | --- | --- |
 | `--key <file>` | New identity | Key file |
 | `--topology <file>` | | Signed topology |
-| `--unsigned-topology <file>` | | Unsigned topology. Give exactly one of the two |
+| `--unsigned-topology <file>` | | Unsigned topology |
+| `--auto-topology` | | Find the relays [without a file](#without-a-file), experimental. Give exactly one of the three |
 | `--trust-authority <hex>` | | Authority you trust; repeatable |
 | `--min-threshold <n>` | Threshold in the file | Smallest quorum. No effect without `--trust-authority` |
 | `--grace-topology`, `--grace-unsigned-topology` | | Second epoch during a change |
@@ -297,7 +298,7 @@ Options: `--bytes` (32768), `--gateways` (1), `--surbs-per-frame` (1).
 nym-blind discover-topology --out unsigned_topology.json
 ```
 
-It finds the relays that operators of Nym nodes announce, and everybody who runs it in the same epoch gets the same file. The summary goes to standard error, with the reason for each announced relay that is not used. The topology goes to standard output or to `--out`. [How it works](../nym-blind-sdk/sdk.md#discovery).
+It finds the relays that operators of Nym nodes announce, and everybody who runs it in the same epoch gets the same file. The summary goes to standard error, with the reason for each announced relay that is not used. The topology goes to standard output or to `--out`. [How it works](../../auto-topology.md).
 
 | Option | Default |
 | --- | --- |
@@ -312,6 +313,24 @@ It finds the relays that operators of Nym nodes announce, and everybody who runs
 | `--out-grace <file>` | None. Fails outside the grace period |
 
 The URL options can be repeated. People who want to meet must use the same epoch length, stake and score. The requests do **not** go through the mixnet, so the servers see your IP address.
+
+### Without a file
+
+`listen`, `dial`, `expose` and `forward` can look for the relays themselves:
+
+```bash
+nym-blind expose --key service.json --auto-topology --target 127.0.0.1:8080
+nym-blind forward --peer <service PeerId> --auto-topology --bind 127.0.0.1:9090
+```
+
+When a new epoch begins, the program moves to its relays by itself and prints `Epoch … has begun`. Open connections go on, and the `PeerId` stays the same.
+
+- A file from `discover-topology` is valid only until the end of its epoch, about six and a half days, and for about a day after it. A program that was started with a file does not get a new one by itself. For anything that runs longer, use `--auto-topology`.
+- The first six options of the table above work here as well.
+- With fewer than 4 relays, the program does not start. If this happens in a later epoch, or if the servers do not answer, it logs a warning, keeps the relays it has, and goes on looking.
+- It does not go together with the options for signed and grace topologies.
+
+### Announcing a relay
 
 For operators, a relay started with [`--nym-node`](../relay/relay.md#on-a-nym-node) prints the line for the description of the Nym node. This command makes the same line for any address:
 

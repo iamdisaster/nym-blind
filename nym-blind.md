@@ -102,11 +102,11 @@ There are three ways to get one:
 | --- | --- | --- |
 | [Signed](crates/transport/transport.md#signed-manifest) | M of N authorities that you pin | Real use |
 | [Unsigned](crates/transport/transport.md#unsigned-topology) | Whoever gave you the file | Tests, small groups |
-| [Discovered](crates/nym-blind-sdk/sdk.md#discovery) | Public Nym and Nyx servers | Experimental; nobody announces a relay yet |
+| [Automatic](auto-topology.md) | Public Nym and Nyx servers | Experimental; no Nym node runs a blind relay yet |
 
 The topology decides which relays you use. Whoever controls it can give you nothing but their own relays. That is why authorities have to be pinned: a signed file alone proves only that somebody signed it.
 
-An epoch ends when you distribute a new topology. With discovery, it ends after a fixed number of blocks on the Nyx chain. During the change, peers and relays can accept the old one as well, which is called the **grace epoch**. Listeners then register in both, and callers try the new one first. Open connections [move along](crates/transport/transport.md#changing-topology-while-connected).
+An epoch ends when you distribute a new topology. With the automatic topology, it ends after a fixed number of blocks on the Nyx chain. During the change, peers and relays can accept the old one as well, which is called the **grace epoch**. Listeners then register in both, and callers try the new one first. Open connections [move along](crates/transport/transport.md#changing-topology-while-connected).
 
 ## When the peer is offline
 
