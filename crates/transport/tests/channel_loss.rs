@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_crypto::{EpochSeed, IdentityKeypair, PeerId, RelayId};
 use mixnet_adapter::{BlindRelayEndpoint, LoopbackMixnet, MixnetBackend};
@@ -33,7 +33,6 @@ fn config() -> TransportConfig {
     }
 }
 
-/// Four relays, so no relay is spare.
 struct Cluster {
     mixnet: LoopbackMixnet,
     topology: EpochTopology,
@@ -41,11 +40,16 @@ struct Cluster {
 }
 
 impl Cluster {
+    /// Four relays, so no relay is spare.
     async fn new() -> Self {
+        Self::with_relays(4).await
+    }
+
+    async fn with_relays(count: u8) -> Self {
         let mixnet = LoopbackMixnet::new();
         let seed = EpochSeed::from_bytes([0x66; 32]);
         let mut relays = Vec::new();
-        for i in 1..=4u8 {
+        for i in 1..=count {
             let id = RelayId::from_bytes([i; 32]);
             let endpoint = mixnet.spawn_relay_endpoint(id).await.expect("relay");
             let relay = BlindRelay::spawn(RelayConfig::new(id, 1, seed), Arc::clone(&endpoint));
@@ -86,10 +90,14 @@ impl Cluster {
     }
 
     async fn endpoint(&self) -> (BlindEndpoint, PeerId) {
+        self.endpoint_with(config()).await
+    }
+
+    async fn endpoint_with(&self, config: TransportConfig) -> (BlindEndpoint, PeerId) {
         let identity = IdentityKeypair::generate(&mut OsRng);
         let peer_id = identity.peer_id();
         let backend: Arc<dyn MixnetBackend> = Arc::new(self.mixnet.clone());
-        let endpoint = BlindEndpoint::new(identity, self.topology.clone(), backend, config())
+        let endpoint = BlindEndpoint::new(identity, self.topology.clone(), backend, config)
             .await
             .expect("endpoint");
         (endpoint, peer_id)
@@ -227,4 +235,37 @@ async fn endpoint_shutdown_releases_a_waiting_flush() {
 
     let result = timeout(Duration::from_secs(2), flush).await;
     assert!(result.expect("flush hangs").expect("join").is_err());
+}
+
+/// Nobody waits for a relay that is down while others can take its place: not the listener, not
+/// the caller, and not the listener when it answers a call. The fifth relay is the spare.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_is_down_does_not_hold_up_anybody() {
+    let mut cluster = Cluster::with_relays(5).await;
+    // Its address stays valid, so messages to it get lost without an error, as on Nym.
+    let (_address, down) = cluster.relays.remove(0);
+    down.shutdown().await;
+
+    let round = Duration::from_secs(1);
+    let patient = TransportConfig {
+        control_retry_interval: round,
+        dial_timeout: Duration::from_secs(30),
+        ..config()
+    };
+    for _ in 0..6 {
+        let (server, server_id) = cluster.endpoint_with(patient.clone()).await;
+        let (client, _) = cluster.endpoint_with(patient.clone()).await;
+        let begun = Instant::now();
+        let mut listener = server.listen().await.expect("listen");
+        assert!(begun.elapsed() < round, "the listener waits");
+
+        let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
+        let begun = Instant::now();
+        let mut stream = client.dial(server_id).await.expect("dial");
+        // One round each for the paths of the caller, the introduction and the paths back.
+        // Waiting until the relay counts as dead takes four rounds for the paths alone.
+        assert!(begun.elapsed() < round * 4, "the call waits");
+        spawn_echo(accept.await.expect("join"));
+        ping(&mut stream).await;
+    }
 }

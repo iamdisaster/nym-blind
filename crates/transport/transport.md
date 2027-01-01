@@ -355,6 +355,7 @@ Change before the relays stop accepting the old epoch. After that, a session tha
 
 ## Known limits
 
+- A connection uses 4 different relays. With exactly 4 in the topology, no new connection can be opened while one of them is down. Open ones go on. With 5 or more, a spare relay takes its place.
 - A restarted relay has also forgotten the listeners registered on it. They register again within 4 minutes. Until then, callers can get `PeerOffline` if this happened to all rendezvous relays of a peer.
 - A session belongs to one pair of peers and does not survive a restart of either process.
 - There is no rekeying during a session.

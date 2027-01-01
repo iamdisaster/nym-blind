@@ -321,136 +321,111 @@ impl EndpointCore {
     }
 
     /// Open `count` distinct blind receive channels excluding `excluded_relays`, pinning
-    /// each path onto a distinct gateway slot in `GatewayPool` and automatically falling
-    /// back to alternate disjoint relay candidates if any selected relay is slow or unreachable.
+    /// each path onto a distinct gateway slot in `GatewayPool`. A relay that is slow gets
+    /// company from a spare one, and the first of them to answer serves the path.
     async fn open_disjoint_rx_paths(
         self: &Arc<Self>,
         topology: &EpochTopology,
         count: usize,
         excluded_relays: &HashSet<RelayId>,
     ) -> Result<Vec<OpenedRxPath>, TransportError> {
-        let mut all_candidates: Vec<RelayDescriptor> = {
+        let (chosen, mut spares) = {
             let mut rng = OsRng;
-            let primary = topology.select_disjoint_relays(count, excluded_relays, &mut rng)?;
-            let primary_ids: HashSet<RelayId> = primary.iter().map(|r| r.relay_id).collect();
-            let mut extras: Vec<RelayDescriptor> = topology
+            let chosen = topology.select_disjoint_relays(count, excluded_relays, &mut rng)?;
+            let mut spares: Vec<RelayDescriptor> = topology
                 .relays()
                 .iter()
                 .filter(|r| {
-                    !excluded_relays.contains(&r.relay_id) && !primary_ids.contains(&r.relay_id)
+                    !excluded_relays.contains(&r.relay_id)
+                        && chosen.iter().all(|c| c.relay_id != r.relay_id)
                 })
                 .cloned()
                 .collect();
-            extras.shuffle(&mut rng);
-            let mut out = primary;
-            out.extend(extras);
-            out
+            spares.shuffle(&mut rng);
+            (chosen, spares)
         };
 
         let pool_size = self.gateway_pool.pool_size().await.max(1);
         let initial_surbs = self.config.initial_surbs_per_path;
-        let has_fallbacks = all_candidates.len() > count;
-        let primary_attempts = if has_fallbacks {
-            2
-        } else {
+        let attempts = if spares.is_empty() {
             self.config.control_max_attempts
+        } else {
+            2
         };
-
-        let primary_batch: Vec<RelayDescriptor> = all_candidates.drain(..count).collect();
-        let topology_owned = topology.clone();
-
-        // Open initial disjoint Rx paths concurrently so live Nym channel setup takes ~1 RTT.
-        let mut join_set = tokio::task::JoinSet::new();
-        for (idx, relay) in primary_batch.into_iter().enumerate() {
+        let begin = |opening: &mut tokio::task::JoinSet<_>, slot: usize, relay: RelayDescriptor| {
             let core = Arc::clone(self);
-            let topology = topology_owned.clone();
-            let path_id = (idx as u16) + 1;
-            let gw_idx = idx % pool_size;
-            join_set.spawn(async move {
+            let topology = topology.clone();
+            opening.spawn(async move {
+                let path_id = (slot as u16) + 1;
+                let gateway = slot % pool_size;
                 let res = core
                     .open_blind_rx_channel_with_limit(
                         &topology,
                         &relay,
                         path_id,
                         1,
-                        gw_idx,
+                        gateway,
                         initial_surbs,
-                        primary_attempts,
+                        attempts,
                     )
                     .await;
-                (idx, res)
+                (slot, res)
             });
-        }
+        };
 
-        let mut opened_pairs: Vec<(usize, OpenedRxPath)> = Vec::new();
-        let mut failed_slots: Vec<usize> = Vec::new();
+        let mut paths: Vec<Option<OpenedRxPath>> = vec![None; chosen.len()];
+        let mut opening = tokio::task::JoinSet::new();
+        for (slot, relay) in chosen.into_iter().enumerate() {
+            begin(&mut opening, slot, relay);
+        }
+        let patience = self.config.control_retry_interval;
+        let mut too_slow = tokio::time::interval_at(Instant::now() + patience, patience);
         let mut first_err: Option<TransportError> = None;
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok((idx, Ok(path))) => opened_pairs.push((idx, path)),
-                Ok((idx, Err(err))) => {
-                    failed_slots.push(idx);
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(TransportError::Protocol("rx open task panicked"));
-                    }
-                }
-            }
-        }
-
-        // If any primary relay failed/timed out, transparently fall back to spare disjoint relays!
-        if !failed_slots.is_empty() && !all_candidates.is_empty() {
-            let mut spare_iter = all_candidates.into_iter();
-            let mut still_failed = false;
-            for slot_idx in failed_slots {
-                let path_id = (slot_idx as u16) + 1;
-                let gw_idx = slot_idx % pool_size;
-                let mut slot_opened = false;
-                for spare in spare_iter.by_ref() {
-                    match self
-                        .open_blind_rx_channel_with_limit(
-                            topology,
-                            &spare,
-                            path_id,
-                            1,
-                            gw_idx,
-                            initial_surbs,
-                            2,
-                        )
-                        .await
-                    {
-                        Ok(path) => {
-                            opened_pairs.push((slot_idx, path));
-                            slot_opened = true;
-                            break;
-                        }
-                        Err(err) => {
-                            first_err = Some(err);
+        while paths.iter().any(Option::is_none) {
+            let mut needs_spare: Vec<usize> = Vec::new();
+            tokio::select! {
+                opened = opening.join_next() => match opened {
+                    Some(Ok((slot, Ok(path)))) if paths[slot].is_none() => paths[slot] = Some(path),
+                    Some(Ok((_, Ok(too_late)))) => self.close_rx_paths(&[too_late]).await,
+                    Some(Ok((slot, Err(err)))) => {
+                        first_err.get_or_insert(err);
+                        if paths[slot].is_none() {
+                            needs_spare.push(slot);
                         }
                     }
-                }
-                if !slot_opened {
-                    still_failed = true;
-                    break;
+                    Some(Err(_)) => {
+                        first_err.get_or_insert(TransportError::Protocol("rx open task panicked"));
+                    }
+                    None => break,
+                },
+                _ = too_slow.tick() => {
+                    needs_spare.extend((0..paths.len()).filter(|&slot| paths[slot].is_none()));
                 }
             }
-            if !still_failed {
-                first_err = None;
+            for slot in needs_spare {
+                if let Some(relay) = spares.pop() {
+                    begin(&mut opening, slot, relay);
+                }
             }
         }
 
-        if let Some(err) = first_err {
-            let to_close: Vec<OpenedRxPath> = opened_pairs.into_iter().map(|(_, p)| p).collect();
-            self.close_rx_paths(&to_close).await;
-            return Err(err);
-        }
+        // A channel that opens after all is closed again.
+        let core = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(opened) = opening.join_next().await {
+                if let Ok((_, Ok(too_late))) = opened {
+                    core.close_rx_paths(&[too_late]).await;
+                }
+            }
+        });
 
-        opened_pairs.sort_by_key(|(idx, _)| *idx);
-        Ok(opened_pairs.into_iter().map(|(_, p)| p).collect())
+        let complete = paths.iter().all(Option::is_some);
+        let paths: Vec<OpenedRxPath> = paths.into_iter().flatten().collect();
+        if !complete {
+            self.close_rx_paths(&paths).await;
+            return Err(first_err.unwrap_or(TransportError::Timeout("OpenChannel")));
+        }
+        Ok(paths)
     }
 
     /// Register a blinded `OpenIntro` slot on a deterministic HRW rendezvous relay.
@@ -950,37 +925,21 @@ impl BlindEndpoint {
             d.intro_inbound_tx = Some(intro_tx);
         }
 
-        let pool_size = self.core.gateway_pool.pool_size().await.max(1);
-        let mut join_set = tokio::task::JoinSet::new();
-        let mut slot_idx = 0usize;
-        for listen_epoch in &listen_epochs {
-            let epoch_id = listen_epoch.topology.epoch_id();
-            let epoch_seed = listen_epoch.topology.epoch_seed();
-            let topology = listen_epoch.topology.clone();
-            for relay in listen_epoch.rendezvous.iter() {
-                let core = Arc::clone(&self.core);
-                let topology = topology.clone();
-                let relay = relay.clone();
-                let gw = slot_idx % pool_size;
-                slot_idx = slot_idx.saturating_add(1);
-                join_set.spawn(async move {
-                    let bkp = core.identity.derive_blinded(epoch_id, &epoch_seed)?;
-                    core.open_intro_slot(&topology, &relay, &bkp, gw).await
-                });
+        // One relay is enough to be found. The others go on in the background, so that one that
+        // is down does not hold up the start.
+        let mut registering = register_at_relays(&self.core, listen_epochs).await;
+        loop {
+            match registering.join_next().await {
+                Some(Ok(Ok(()))) => break,
+                Some(_) => {}
+                None => {
+                    return Err(TransportError::Timeout(
+                        "failed to open intro slot at any HRW rendezvous relay",
+                    ));
+                }
             }
         }
-
-        let mut opened_count = 0usize;
-        while let Some(res) = join_set.join_next().await {
-            if matches!(res, Ok(Ok(()))) {
-                opened_count += 1;
-            }
-        }
-        if opened_count == 0 {
-            return Err(TransportError::Timeout(
-                "failed to open intro slot at any HRW rendezvous relay",
-            ));
-        }
+        registering.detach_all();
 
         let (accept_tx, accept_rx) = mpsc::channel(self.core.config.accept_queue_capacity);
         let listener_task = spawn_listener_accept_loop(
@@ -1781,35 +1740,43 @@ impl ListenerSharedState {
     }
 }
 
-/// Register the listener again at its rendezvous relays, in the background: this brings
-/// fresh intro SURBs and starts the lease of each slot again.
+/// Register the listener at its rendezvous relays, all at the same time.
+async fn register_at_relays(
+    core: &Arc<EndpointCore>,
+    listen_epochs: Vec<ListenEpoch>,
+) -> tokio::task::JoinSet<Result<(), TransportError>> {
+    let pool_size = core.gateway_pool.pool_size().await.max(1);
+    let mut registering = tokio::task::JoinSet::new();
+    let mut slot_idx = 0usize;
+    for listen_epoch in listen_epochs {
+        for relay in listen_epoch.rendezvous {
+            let core = Arc::clone(core);
+            let topology = listen_epoch.topology.clone();
+            let gw = slot_idx % pool_size;
+            slot_idx = slot_idx.saturating_add(1);
+            registering.spawn(async move {
+                let bkp = core
+                    .identity
+                    .derive_blinded(topology.epoch_id(), &topology.epoch_seed())?;
+                let res = core.open_intro_slot(&topology, &relay, &bkp, gw).await;
+                if let Err(err) = &res {
+                    debug!(relay = %relay.relay_id, error = %err, "cannot register at this relay");
+                }
+                res
+            });
+        }
+    }
+    registering
+}
+
+/// Register the listener again, in the background: this brings fresh intro SURBs and starts
+/// the lease of each slot again.
 fn spawn_intro_restock(core: &Arc<EndpointCore>) {
     let core = Arc::clone(core);
-    let Ok(listen_epochs) = core.listen_epochs() else {
-        return;
-    };
     tokio::spawn(async move {
-        let pool_size = core.gateway_pool.pool_size().await.max(1);
-        let mut join_set = tokio::task::JoinSet::new();
-        let mut slot_idx = 0usize;
-        for listen_epoch in listen_epochs {
-            let epoch_id = listen_epoch.topology.epoch_id();
-            let epoch_seed = listen_epoch.topology.epoch_seed();
-            for relay in listen_epoch.rendezvous {
-                let c = Arc::clone(&core);
-                let topology = listen_epoch.topology.clone();
-                let gw = slot_idx % pool_size;
-                slot_idx = slot_idx.saturating_add(1);
-                join_set.spawn(async move {
-                    if let Ok(bkp) = c.identity.derive_blinded(epoch_id, &epoch_seed) {
-                        if let Err(err) = c.open_intro_slot(&topology, &relay, &bkp, gw).await {
-                            debug!(relay = %relay.relay_id, error = %err, "intro slot renewal failed");
-                        }
-                    }
-                });
-            }
+        if let Ok(listen_epochs) = core.listen_epochs() {
+            register_at_relays(&core, listen_epochs).await.detach_all();
         }
-        while join_set.join_next().await.is_some() {}
     });
 }
 

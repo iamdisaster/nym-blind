@@ -40,7 +40,7 @@ Version 1.0.0. Before you rely on it, you should know:
 - Rust 1.81 or later
 - Internet access to the Nym network, with enough upload. In the normal mode, a peer sends about 1.1 Mbit/s **all the time**, and a relay at least as much. See [Nym modes](nym-development_vs_nym_default.md#what-it-means-for-the-connection)
 - `jq` for the quick start
-- At least 4 relays; 6 or more are better
+- At least 5 relays. 4 are enough to start, but then no new connection can be opened while one of them is down
 
 ## Build
 
