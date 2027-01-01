@@ -30,6 +30,7 @@ zeroize.workspace = true
 [dev-dependencies]
 clap.workspace = true
 sha2.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 
 [lints]

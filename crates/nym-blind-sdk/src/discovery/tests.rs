@@ -474,3 +474,102 @@ async fn resolve_epochs_activates_and_expires_grace_window() {
     assert_eq!(pair.primary.latest_height, 210);
     assert!(pair.grace.is_none());
 }
+
+/// Shows the next of these networks each time somebody asks for the newest block.
+struct Passing(std::sync::Mutex<(MapDiscoveryHttp, Vec<MapDiscoveryHttp>)>);
+
+impl Passing {
+    fn new(mut networks: Vec<MapDiscoveryHttp>) -> Self {
+        networks.reverse();
+        Self(std::sync::Mutex::new((MapDiscoveryHttp::new(), networks)))
+    }
+}
+
+#[async_trait::async_trait]
+impl DiscoveryHttp for Passing {
+    async fn get_text(&self, url: &str) -> Result<String, EpochError> {
+        let now = {
+            let mut state = self.0.lock().unwrap();
+            if url.ends_with("/status") {
+                match state.1.pop() {
+                    Some(next) => state.0 = next,
+                    None => state.0 = MapDiscoveryHttp::new(),
+                }
+            }
+            state.0.clone()
+        };
+        now.get_text(url).await
+    }
+}
+
+/// The epochs handed over while `networks` pass by, with the number of relays in each.
+async fn followed(networks: Vec<MapDiscoveryHttp>) -> Vec<(u64, usize, Option<u64>)> {
+    let http = Passing::new(networks);
+    let seen = std::sync::Mutex::new(Vec::new());
+    let config = test_config();
+    let follow = follow_topologies(&config, &http, 2, |topologies| {
+        let (now, before) = (topologies.primary(), topologies.grace());
+        let before = before.map(EpochTopology::epoch_id);
+        seen.lock()
+            .unwrap()
+            .push((now.epoch_id(), now.len(), before));
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(36_000), follow).await;
+    seen.into_inner().unwrap()
+}
+
+/// Epoch 3 began at block 300, and the chain knows `nodes` in both epochs.
+fn third_epoch(latest: u64, nodes: &[Node]) -> MapDiscoveryHttp {
+    let mut http = network(latest, nodes);
+    http.insert("http://rpc.test/block?height=300", rpc_block(0xCC));
+    add_chain(&mut http, "http://rpc.test", 300, nodes);
+    http
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_new_epoch_is_handed_over_once_together_with_the_previous_one() {
+    let nodes = [good(1, 0x11), good(2, 0x22), good(3, 0x33)];
+    let down = MapDiscoveryHttp::new;
+    let seen = followed(vec![
+        network(250, &nodes),
+        down(),
+        // The first answer shows the new epoch, the second one comes with the relays.
+        third_epoch(304, &nodes),
+        third_epoch(304, &nodes),
+        // A server that is behind, and the same epoch again.
+        network(299, &nodes),
+        third_epoch(340, &nodes),
+    ])
+    .await;
+    assert_eq!(seen, [(3, 3, Some(2))]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_epoch_with_too_few_relays_changes_nothing_until_there_are_enough() {
+    let nodes = [good(1, 0x11), good(2, 0x22)];
+    let alone = [good(1, 0x11)];
+    let seen = followed(vec![
+        third_epoch(304, &alone),
+        third_epoch(304, &alone),
+        third_epoch(330, &nodes),
+        third_epoch(330, &nodes),
+    ])
+    .await;
+    assert_eq!(seen, [(3, 2, None)], "the previous epoch no longer counts");
+}
+
+#[tokio::test]
+async fn the_previous_epoch_ends_with_its_last_blocks() {
+    let nodes = [good(1, 0x11), good(2, 0x22)];
+    let config = test_config();
+    let found = report(&third_epoch(304, &nodes)).await.discovered.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let left = found.grace_until(&config).unwrap() - now;
+    assert!((35..=36).contains(&left), "6 blocks are left, got {left} s");
+
+    let found = report(&third_epoch(350, &nodes)).await.discovered.unwrap();
+    assert_eq!(found.grace_until(&config), None);
+}

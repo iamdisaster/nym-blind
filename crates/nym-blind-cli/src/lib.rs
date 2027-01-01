@@ -9,4 +9,5 @@ pub mod keyfile;
 pub mod live_smoke;
 pub mod nym_mode;
 pub mod offline;
+pub mod topology;
 pub mod tunnel;

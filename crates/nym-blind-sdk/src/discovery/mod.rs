@@ -18,6 +18,7 @@ mod config;
 mod directory;
 mod error;
 mod filter;
+mod follow;
 mod parse;
 mod schema;
 
@@ -36,6 +37,7 @@ pub use config::{
 pub use directory::{explorer_page_url, EXPLORER_PAGE_SIZE};
 pub use error::DiscoveryError;
 pub use filter::{select_blind_relays, LeftOut, Selection};
+pub use follow::follow_topologies;
 pub use parse::{
     announced_relay, format_announce_line, is_valid_nym_address, parse_nym_blind_announcement,
     AnnouncedRelay, Announcement, ANNOUNCE_PREFIX,

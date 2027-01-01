@@ -64,7 +64,7 @@ enum Command {
     /// Experimental: discover an unsigned topology from Nyx epochs and Nym Node announcements. Not usable on live mainnet yet.
     #[command(visible_alias = "discover")]
     DiscoverTopology(DiscoverTopologyArgs),
-    /// Print the `nym-blind:<relay_id>=<nym_addr>` line for a Nym Node `description.toml`.
+    /// Print the `nym-blind:<epoch>=<nym_addr>` line for a Nym Node `description.toml`.
     AnnounceLine(AnnounceLineArgs),
 }
 
@@ -271,10 +271,10 @@ mod tests {
         }) = listen
         {
             assert_eq!(
-                args.unsigned_topology.as_deref(),
+                args.topology.unsigned_topology.as_deref(),
                 Some(std::path::Path::new("unsigned.json"))
             );
-            assert!(args.topology.is_none());
+            assert!(args.topology.topology.is_none());
         }
 
         let dial = Cli::try_parse_from([
@@ -318,6 +318,44 @@ mod tests {
             "unsigned.json",
         ]);
         assert!(both.is_err());
+    }
+
+    #[test]
+    fn auto_topology_replaces_a_file_and_does_not_mix_with_one() {
+        let peer = "11".repeat(32);
+        let commands: [&[&str]; 4] = [
+            &["listen"],
+            &["dial", "--peer", &peer],
+            &["expose", "--target", "127.0.0.1:22"],
+            &["forward", "--peer", &peer, "--bind", "127.0.0.1:9090"],
+        ];
+        let parses = |command: &[&str], flags: &[&str]| {
+            let all = [&["nym-blind"], command, flags].concat();
+            Cli::try_parse_from(all).is_ok()
+        };
+        for command in commands {
+            assert!(!parses(command, &[]), "{command:?} without relays");
+            assert!(parses(command, &["--auto-topology"]));
+            assert!(parses(
+                command,
+                &[
+                    "--auto-topology",
+                    "--epoch-blocks",
+                    "60",
+                    "--min-stake",
+                    "5"
+                ]
+            ));
+            for flags in [
+                ["--topology", "t.json"],
+                ["--unsigned-topology", "t.json"],
+                ["--grace-unsigned-topology", "t.json"],
+                ["--trust-authority", &peer],
+            ] {
+                let both = [&["--auto-topology"], &flags[..]].concat();
+                assert!(!parses(command, &both), "{command:?} {flags:?}");
+            }
+        }
     }
 
     #[test]

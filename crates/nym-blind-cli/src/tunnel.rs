@@ -12,7 +12,7 @@ use nym_blind_sdk::mux::{
     proxy_tcp_and_mux, MuxConfig, MuxSession, DEFAULT_MAX_CONCURRENT_STREAMS, MAX_MUX_PAYLOAD,
 };
 use nym_blind_sdk::{
-    BlindNode, IdentityKeypair, NymMixnetMode, RecoveryProfile, RelayId, DEFAULT_RENDEZVOUS_K,
+    IdentityKeypair, NymMixnetMode, RecoveryProfile, RelayId, DEFAULT_RENDEZVOUS_K,
 };
 use rand::rngs::OsRng;
 use tokio::net::{TcpListener, TcpStream};
@@ -20,10 +20,12 @@ use tokio::sync::{RwLock, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::commands::{
-    apply_cli_topologies, format_short_relays, keepalive_from_secs, load_cli_grace_topology,
-    load_cli_topology, CliRecoveryProfile, ProfileKind, DEFAULT_KEEPALIVE_SECS,
+    format_short_relays, keepalive_from_secs, CliRecoveryProfile, ProfileKind,
+    DEFAULT_KEEPALIVE_SECS,
 };
+use crate::discover::DiscoveryArgs;
 use crate::keyfile::{load_identity, parse_peer_id_hex};
+use crate::topology::TopologyArgs;
 
 /// Default maximum concurrent blind sessions accepted by `expose` (anti-DoS bound).
 const DEFAULT_MAX_SESSIONS: usize = 16;
@@ -36,31 +38,8 @@ pub struct ExposeArgs {
     /// Path to service's Ed25519 JSON keyfile (generates an ephemeral identity if omitted).
     #[arg(long)]
     pub key: Option<PathBuf>,
-    /// Path to M-of-N signed epoch topology manifest JSON.
-    #[arg(
-        long,
-        required_unless_present = "unsigned_topology",
-        conflicts_with = "unsigned_topology"
-    )]
-    pub topology: Option<PathBuf>,
-    /// Path to an unsigned epoch topology JSON snapshot (`epoch_id`, `epoch_seed`, `relays`).
-    #[arg(long = "unsigned-topology")]
-    pub unsigned_topology: Option<PathBuf>,
-    /// Optional signed topology accepted as the grace epoch during cutover.
-    #[arg(long = "grace-topology")]
-    pub grace_topology: Option<PathBuf>,
-    /// Optional unsigned topology accepted as the grace epoch during cutover.
-    #[arg(long = "grace-unsigned-topology", conflicts_with = "grace_topology")]
-    pub grace_unsigned_topology: Option<PathBuf>,
-    /// Unix timestamp after which the grace topology is ignored.
-    #[arg(long = "grace-until")]
-    pub grace_until: Option<u64>,
-    /// Optional pinned trusted authority pubkey hex (repeatable).
-    #[arg(long = "trust-authority")]
-    pub trust_authorities: Vec<String>,
-    /// Minimum required quorum when `--trust-authority` is set.
-    #[arg(long)]
-    pub min_threshold: Option<usize>,
+    #[command(flatten)]
+    pub topology: TopologyArgs,
     /// Traffic shaping profile advertised for incoming sessions.
     #[arg(long, value_enum, default_value_t = ProfileKind::ElasticBulk)]
     pub profile: ProfileKind,
@@ -90,6 +69,8 @@ pub struct ExposeArgs {
     /// Optional preferred Nym gateway base58 identity.
     #[arg(long)]
     pub gateway: Option<String>,
+    #[command(flatten, next_help_heading = "Only with --auto-topology")]
+    pub discovery: DiscoveryArgs,
 }
 
 #[derive(Debug, Args)]
@@ -103,31 +84,8 @@ pub struct ForwardArgs {
     /// Path to client's Ed25519 JSON keyfile (generates an ephemeral identity if omitted).
     #[arg(long)]
     pub key: Option<PathBuf>,
-    /// Path to M-of-N signed epoch topology manifest JSON.
-    #[arg(
-        long,
-        required_unless_present = "unsigned_topology",
-        conflicts_with = "unsigned_topology"
-    )]
-    pub topology: Option<PathBuf>,
-    /// Path to an unsigned epoch topology JSON snapshot (`epoch_id`, `epoch_seed`, `relays`).
-    #[arg(long = "unsigned-topology")]
-    pub unsigned_topology: Option<PathBuf>,
-    /// Optional signed topology accepted as the grace epoch during cutover.
-    #[arg(long = "grace-topology")]
-    pub grace_topology: Option<PathBuf>,
-    /// Optional unsigned topology accepted as the grace epoch during cutover.
-    #[arg(long = "grace-unsigned-topology", conflicts_with = "grace_topology")]
-    pub grace_unsigned_topology: Option<PathBuf>,
-    /// Unix timestamp after which the grace topology is ignored.
-    #[arg(long = "grace-until")]
-    pub grace_until: Option<u64>,
-    /// Optional pinned trusted authority pubkey hex (repeatable).
-    #[arg(long = "trust-authority")]
-    pub trust_authorities: Vec<String>,
-    /// Minimum required quorum when `--trust-authority` is set.
-    #[arg(long)]
-    pub min_threshold: Option<usize>,
+    #[command(flatten)]
+    pub topology: TopologyArgs,
     /// Traffic shaping profile for the blind tunnel.
     #[arg(long, value_enum, default_value_t = ProfileKind::ElasticBulk)]
     pub profile: ProfileKind,
@@ -157,6 +115,8 @@ pub struct ForwardArgs {
     /// Optional preferred Nym gateway base58 identity.
     #[arg(long)]
     pub gateway: Option<String>,
+    #[command(flatten, next_help_heading = "Only with --auto-topology")]
+    pub discovery: DiscoveryArgs,
 }
 
 /// Run `nym-blind expose`: accept mutually anonymous `BlindStream`s and multiplex every
@@ -166,36 +126,23 @@ pub async fn cmd_expose(args: ExposeArgs, nym_mode: NymMixnetMode) -> Result<(),
         Some(ref path) => load_identity(path).map_err(|e| e.to_string())?,
         None => IdentityKeypair::generate(&mut OsRng),
     };
-    let loaded = load_cli_topology(
-        args.topology.as_ref(),
-        args.unsigned_topology.as_ref(),
-        &args.trust_authorities,
-        args.min_threshold,
-    )?;
-    let topology = loaded.topology;
-    let grace = load_cli_grace_topology(
-        args.grace_topology.as_ref(),
-        args.grace_unsigned_topology.as_ref(),
-        &args.trust_authorities,
-        args.min_threshold,
-        topology.epoch_id(),
-    )?;
+    let relays = args.topology.load(args.discovery).await?;
+    let topology = &relays.topology;
 
     let (blinded, hrw_nodes) = topology
         .rendezvous_nodes(&identity.peer_id(), DEFAULT_RENDEZVOUS_K)
         .map_err(|e| format!("HRW derivation failed: {e}"))?;
 
     let recovery_profile = RecoveryProfile::from(args.recovery);
-    if loaded.signed {
-        println!("BlindTunnel EXPOSE verified M-of-N EpochTopology (live Nym mixnet):");
-    } else {
-        println!("BlindTunnel EXPOSE loaded unsigned EpochTopology (live Nym mixnet):");
-    }
+    println!(
+        "BlindTunnel EXPOSE {} EpochTopology (live Nym mixnet):",
+        relays.origin
+    );
     println!("  NymMode        : {nym_mode}");
     println!("  Recovery       : {recovery_profile}");
     println!("  Target         : {}", args.target);
     println!("  Epoch          : {}", topology.epoch_id());
-    if let Some(ref grace_topo) = grace {
+    if let Some(grace_topo) = &relays.grace {
         println!("  Grace Epoch    : {}", grace_topo.epoch_id());
     }
     println!("  Relays         : {}", topology.len());
@@ -212,23 +159,20 @@ pub async fn cmd_expose(args: ExposeArgs, nym_mode: NymMixnetMode) -> Result<(),
     }
     let _ = std::io::stdout().flush();
 
-    let node = apply_cli_topologies(
-        BlindNode::builder().identity(identity),
-        loaded.signed,
-        topology,
-        grace,
-        args.grace_until,
-    )
-    .nym_mode(nym_mode)
-    .traffic_profile(args.profile.to_wire_profile(args.interval_ms))
-    .recovery_profile(recovery_profile)
-    .keepalive(keepalive_from_secs(args.keepalive))
-    .gateways(args.gateways)
-    .surbs_per_frame(args.surbs_per_frame)
-    .preferred_gateway(args.gateway)
-    .build()
-    .await
-    .map_err(|e| format!("failed creating BlindNode on Nym mixnet: {e}"))?;
+    let node = relays
+        .builder()
+        .identity(identity)
+        .nym_mode(nym_mode)
+        .traffic_profile(args.profile.to_wire_profile(args.interval_ms))
+        .recovery_profile(recovery_profile)
+        .keepalive(keepalive_from_secs(args.keepalive))
+        .gateways(args.gateways)
+        .surbs_per_frame(args.surbs_per_frame)
+        .preferred_gateway(args.gateway)
+        .build()
+        .await
+        .map_err(|e| format!("failed creating BlindNode on Nym mixnet: {e}"))?;
+    let node = relays.follow(node);
 
     let mut listener = node
         .listen()
@@ -334,7 +278,7 @@ pub async fn cmd_expose(args: ExposeArgs, nym_mode: NymMixnetMode) -> Result<(),
         while closing.join_next().await.is_some() {}
         session_tasks.abort_all();
         drop(listener);
-        let _ = node.shutdown().await;
+        node.shutdown().await;
     })
     .await;
     Ok(())
@@ -348,20 +292,8 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
         Some(ref path) => load_identity(path).map_err(|e| e.to_string())?,
         None => IdentityKeypair::generate(&mut OsRng),
     };
-    let loaded = load_cli_topology(
-        args.topology.as_ref(),
-        args.unsigned_topology.as_ref(),
-        &args.trust_authorities,
-        args.min_threshold,
-    )?;
-    let topology = loaded.topology;
-    let grace = load_cli_grace_topology(
-        args.grace_topology.as_ref(),
-        args.grace_unsigned_topology.as_ref(),
-        &args.trust_authorities,
-        args.min_threshold,
-        topology.epoch_id(),
-    )?;
+    let relays = args.topology.load(args.discovery).await?;
+    let topology = &relays.topology;
 
     let (blinded, hrw_nodes) = topology
         .rendezvous_nodes(&remote_peer, DEFAULT_RENDEZVOUS_K)
@@ -375,7 +307,7 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
     println!("  Local PeerId   : {}", identity.peer_id());
     println!("  Remote PeerId  : {remote_peer}");
     println!("  Epoch          : {}", topology.epoch_id());
-    if let Some(ref grace_topo) = grace {
+    if let Some(grace_topo) = &relays.grace {
         println!("  Grace Epoch    : {}", grace_topo.epoch_id());
     }
     println!("  BlindedPeerId  : {blinded}");
@@ -389,14 +321,9 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
     );
     let _ = std::io::stdout().flush();
 
-    let node = Arc::new(
-        apply_cli_topologies(
-            BlindNode::builder().identity(identity),
-            loaded.signed,
-            topology,
-            grace,
-            args.grace_until,
-        )
+    let node = relays
+        .builder()
+        .identity(identity)
         .nym_mode(nym_mode)
         .traffic_profile(args.profile.to_wire_profile(args.interval_ms))
         .recovery_profile(recovery_profile)
@@ -407,8 +334,8 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
         .preferred_gateway(args.gateway)
         .build()
         .await
-        .map_err(|e| format!("failed creating BlindNode on Nym mixnet: {e}"))?,
-    );
+        .map_err(|e| format!("failed creating BlindNode on Nym mixnet: {e}"))?;
+    let node = relays.follow(node);
 
     let mux_cfg = MuxConfig {
         max_concurrent_streams: args.max_streams.max(1),
@@ -446,7 +373,7 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
     let _ = std::io::stdout().flush();
 
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-    let sup_node = Arc::clone(&node);
+    let sup_node = node.share();
     let sup_mux = Arc::clone(&current_mux);
     let supervisor = tokio::spawn(async move {
         let mut backoff = Duration::from_secs(2);
@@ -552,9 +479,7 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
         proxy_tasks.abort_all();
         let _ = supervisor.await;
 
-        if let Ok(owned_node) = Arc::try_unwrap(node) {
-            let _ = owned_node.shutdown().await;
-        }
+        node.shutdown().await;
     })
     .await;
     Ok(())

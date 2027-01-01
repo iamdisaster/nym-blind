@@ -40,9 +40,9 @@ impl EpochArgs {
     }
 }
 
-/// Flags for experimental unsigned topology discovery.
+/// Flags that decide which relays are found. Peers who want to meet need the same values.
 #[derive(Debug, Args)]
-pub struct DiscoverTopologyArgs {
+pub struct DiscoveryArgs {
     #[command(flatten)]
     pub epoch: EpochArgs,
     /// Node Status API base URL (repeatable). Defaults to `https://mainnet-node-status-api.nymtech.cc`.
@@ -54,6 +54,25 @@ pub struct DiscoverTopologyArgs {
     /// Minimum stake of a node, in NYM, when the epoch began.
     #[arg(long = "min-stake", default_value_t = DEFAULT_MIN_STAKE_NYM)]
     pub min_stake: u128,
+}
+
+impl DiscoveryArgs {
+    pub(crate) fn config(self) -> DiscoveryConfig {
+        let mut config = self.epoch.config();
+        config.min_performance_score = self.min_performance;
+        config.min_stake_nym = self.min_stake;
+        if !self.node_status.is_empty() {
+            config.node_status_urls = self.node_status;
+        }
+        config
+    }
+}
+
+/// Flags for experimental unsigned topology discovery.
+#[derive(Debug, Args)]
+pub struct DiscoverTopologyArgs {
+    #[command(flatten)]
+    pub discovery: DiscoveryArgs,
     /// Fail with fewer relays than this.
     #[arg(long = "min-relays", default_value_t = DEFAULT_MIN_RELAYS)]
     pub min_relays: usize,
@@ -80,13 +99,8 @@ pub struct AnnounceLineArgs {
 
 /// Run discovery, print a summary, and optionally write unsigned topology JSON.
 pub async fn cmd_discover_topology(args: DiscoverTopologyArgs) -> Result<(), String> {
-    let mut config = args.epoch.config();
-    config.min_performance_score = args.min_performance;
-    config.min_stake_nym = args.min_stake;
+    let mut config = args.discovery.config();
     config.min_relays = args.min_relays;
-    if !args.node_status.is_empty() {
-        config.node_status_urls = args.node_status;
-    }
 
     let report = discover_unsigned_topology_report(&config)
         .await
