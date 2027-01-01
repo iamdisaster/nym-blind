@@ -361,13 +361,17 @@ Relays that all run on your machine do not protect you from yourself as their op
 
 ## Discovery
 
-> **Experimental, and not usable on the live network yet.** It relies on Nym node operators publishing an announcement, which they do not do at this point.
+> **Experimental.** No operator of a Nym node announces a relay yet, so on the live network it finds none.
 
-The idea: every peer computes the same topology from public data, without authorities.
+The idea: every peer computes the same topology from public data, without authorities and without a shared file.
 
-1. **Epoch:** taken from the height of the Nyx chain. An epoch lasts 100,000 blocks. Its seed comes from the hash of its first block. If you configure several RPC servers, they must agree.
-2. **Relays:** Nym nodes whose description contains a line `nym-blind:<relay id>=<nym address>`. Nodes must be bonded, have stake, belong to the active set and have a performance of at least 0.90. Each node counts once. Ids or addresses that appear twice are dropped.
-3. **Grace:** for 14,400 blocks after a change, the previous epoch is returned as well.
+1. **Epoch:** taken from the height of the Nyx chain. An epoch lasts 100,000 blocks, about six and a half days. Its seed comes from the hash of its first block.
+2. **Announcements:** the description of a Nym node contains `nym-blind:<first epoch>=<nym address>`. The line counts from that epoch on. Operators name a future one, so every peer has read the line before it counts, and all change together.
+3. **Who takes part:** the chain decides, as it was **at the first block of the epoch**. The node must be bonded, have at least 100,000 NYM of stake and a mean score of at least 90% over the 24 hours before, and only one node counts for each wallet. The past does not change, so the answer is the same for everybody at any time.
+4. **Names:** the `RelayId` is the identity key of the Nym node, also from the chain. An operator cannot choose it, and copying the announcement of somebody else does not replace that relay.
+5. **Grace:** for 14,400 blocks after a change, the previous epoch is returned as well, with the relays it had.
+
+The descriptions are the only part that is not on the chain. Two peers can see a small difference, for example when a server hides one. That does no harm: peers meet at three relays, and a session goes on if the other side also names a relay that is not in the own list.
 
 ```rust,no_run
 use nym_blind_sdk::{discover_unsigned_topology, BlindNode, DiscoveryConfig, SdkError};
@@ -382,9 +386,11 @@ async fn discover() -> Result<BlindNode, SdkError> {
 }
 ```
 
-`discover_unsigned_topology_report` also returns the counters of each step when no relay is left, which helps to find out why. `format_announce_line` and `parse_nym_blind_announcement` handle the announcement line. The functions ending in `_with` take your own HTTP client.
+`discover_unsigned_topology_report` also returns the result when there are fewer than `min_relays`, with the reason for each announced relay that is not used. `format_announce_line` and `parse_nym_blind_announcement` handle the announcement. The functions ending in `_with` take your own HTTP client.
 
-Requests go directly to the public Nym and Nyx servers, **not** through the mixnet. Those servers see your IP address. You also trust them: a wrong answer leads to a wrong topology.
+Within an epoch the result does not change, so you can keep it. Reading all descriptions takes about 3.5 MB. `resolve_epochs` is enough to find out whether a new epoch has begun.
+
+Requests go directly to the public Nym and Nyx servers, **not** through the mixnet. Those servers see your IP address. You also trust them: a wrong answer leads to a wrong topology. If you set several RPC servers, those that answer must agree. Stake makes it expensive to run many relays, not impossible.
 
 ## Errors
 

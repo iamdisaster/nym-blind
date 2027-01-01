@@ -9,6 +9,7 @@ readme = "sdk.md"
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 blake3.workspace = true
 bs58 = "0.5"
 bytes.workspace = true

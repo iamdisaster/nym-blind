@@ -21,10 +21,10 @@ pub struct ReqwestDiscoveryHttp {
 }
 
 impl ReqwestDiscoveryHttp {
-    /// Build a client with a 30s timeout.
+    /// Build a client. A server that stalls is asked again after 15 seconds.
     pub fn new() -> Result<Self, DiscoveryError> {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(15))
             .user_agent("nym-blind-discovery/1.0")
             .build()
             .map_err(|e| DiscoveryError::Http(format!("failed building HTTP client: {e}")))?;
@@ -32,26 +32,49 @@ impl ReqwestDiscoveryHttp {
     }
 }
 
-#[async_trait]
-impl DiscoveryHttp for ReqwestDiscoveryHttp {
-    async fn get_text(&self, url: &str) -> Result<String, DiscoveryError> {
+/// Attempts for one request. The public servers often answer 502 once and then work.
+const ATTEMPTS: u32 = 4;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+impl ReqwestDiscoveryHttp {
+    /// One attempt. The flag tells whether another one can help.
+    async fn attempt(&self, url: &str) -> Result<String, (bool, String)> {
         let response = self
             .client
             .get(url)
             .send()
             .await
-            .map_err(|e| DiscoveryError::Http(format!("GET {url} failed: {e}")))?;
+            .map_err(|e| (true, format!("failed: {}", e.without_url())))?;
         let status = response.status();
-        let body = response
+        if !status.is_success() {
+            let again = status.is_server_error() || status.as_u16() == 429;
+            return Err((again, format!("returned HTTP {status}")));
+        }
+        response
             .text()
             .await
-            .map_err(|e| DiscoveryError::Http(format!("GET {url} body read failed: {e}")))?;
-        if !status.is_success() {
-            return Err(DiscoveryError::Http(format!(
-                "GET {url} returned HTTP {status}"
-            )));
+            .map_err(|e| (true, format!("body read failed: {}", e.without_url())))
+    }
+}
+
+#[async_trait]
+impl DiscoveryHttp for ReqwestDiscoveryHttp {
+    async fn get_text(&self, url: &str) -> Result<String, DiscoveryError> {
+        let mut tries = 1;
+        loop {
+            match self.attempt(url).await {
+                Ok(body) => return Ok(body),
+                Err((true, _)) if tries < ATTEMPTS => {
+                    tokio::time::sleep(RETRY_DELAY * tries).await;
+                    tries += 1;
+                }
+                Err((_, what)) => {
+                    // Contract questions are long; the part before `?` says enough.
+                    let place = url.split('?').next().unwrap_or(url);
+                    return Err(DiscoveryError::Http(format!("GET {place} {what}")));
+                }
+            }
         }
-        Ok(body)
     }
 }
 

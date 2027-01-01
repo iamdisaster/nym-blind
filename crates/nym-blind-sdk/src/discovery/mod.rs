@@ -1,24 +1,19 @@
-//! Deterministic, signature-less Nym discovery and Nyx epoch resolution.
+//! The same relays for everybody, without signatures and without a shared file.
 //!
-//! Live discovery from Nym nodes is experimental and is not usable on mainnet yet.
-//! It depends on operators publishing `nym-blind:` announcements, which is not yet
-//! adopted on the network.
+//! Live discovery is experimental. It depends on operators of Nym nodes running a relay and
+//! announcing it, which nobody does yet.
 //!
-//! This module resolves a Nyx epoch from Tendermint RPC, scrapes `nym-blind:`
-//! announcements from Nym Node `description.details`, applies active-set / stake /
-//! performance filters, and builds [`EpochTopology::from_unsigned`] snapshots.
+//! 1. An epoch is a fixed number of Nyx blocks. Its first block gives the seed.
+//! 2. Operators announce a relay in the description of their Nym node, and name the epoch
+//!    from which it counts. All peers have read it before then, so they switch together.
+//! 3. The chain decides who takes part: stake and score **at the first block of the epoch**.
+//!    That is the past, so the answer never changes. The `RelayId` is the identity key of
+//!    the node, also from the chain, so nobody can choose one or take that of another node.
 //!
-//! Live JSON field paths confirmed on 2026-12-30:
-//! - Nyx RPC `/status` → `result.sync_info.latest_block_height`
-//! - Nyx RPC `/block?height=` → `result.block_id.hash`
-//! - Node Status `/explorer/v3/nym-nodes` → `items[].description.details`, `bonded`,
-//!   `total_stake`, `identity_key`, `node_id`
-//! - Nym API `/v2/unstable/nym-nodes/skimmed` → `nodes.data[].role` and `performance`
-//!
-//! Validator `/v1/nym-nodes/described` and `/v1/nym-nodes/bonded` do **not** carry
-//! `description.toml` `details`. `https://validator.nymtech.net/api/explorer/v3/nym-nodes`
-//! returned HTTP 404; explorer data is served by the Node Status API.
+//! Only step 2 uses data that can differ for a moment between two peers, for example when a
+//! server hides a description. Peers meet at three relays, so small differences do no harm.
 
+mod chain;
 mod config;
 mod directory;
 mod epoch;
@@ -35,24 +30,26 @@ use transport::{
 
 use crate::error::SdkError;
 
+pub use chain::{contract_query_url, SCORE_EPOCHS};
 pub use config::{
     DiscoveryConfig, DEFAULT_EPOCH_BLOCKS, DEFAULT_GRACE_BLOCKS, DEFAULT_MIN_PERFORMANCE_SCORE,
-    DEFAULT_NODE_STATUS_URL, DEFAULT_NYM_API_URL, DEFAULT_NYX_RPC_URL, EPOCH_SEED_DOMAIN,
+    DEFAULT_MIN_RELAYS, DEFAULT_MIN_STAKE_NYM, DEFAULT_MIXNET_CONTRACT, DEFAULT_NODE_STATUS_URL,
+    DEFAULT_NYX_RPC_URL, DEFAULT_PERFORMANCE_CONTRACT, EPOCH_SEED_DOMAIN,
 };
-pub use directory::{explorer_page_url, skimmed_page_url, EXPLORER_PAGE_SIZE, SKIMMED_PAGE_SIZE};
+pub use directory::{explorer_page_url, EXPLORER_PAGE_SIZE};
 pub use epoch::{
     decode_block_hash, derive_epoch_seed, epoch_from_height, resolve_epochs, ResolvedEpoch,
     ResolvedEpochPair,
 };
 pub use error::DiscoveryError;
-pub use filter::{select_blind_relays, FilterStats};
+pub use filter::{select_blind_relays, LeftOut, Selection};
 pub use http::{join_url, DiscoveryHttp, MapDiscoveryHttp, ReqwestDiscoveryHttp};
 pub use parse::{
-    format_announce_line, is_valid_nym_address, parse_details_announcements,
-    parse_nym_blind_announcement, ANNOUNCE_PREFIX,
+    announced_relay, format_announce_line, is_valid_nym_address, parse_nym_blind_announcement,
+    AnnouncedRelay, Announcement, ANNOUNCE_PREFIX,
 };
 
-use directory::fetch_directory;
+use directory::fetch_descriptions;
 use epoch::ResolvedEpoch as Epoch;
 use http::ReqwestDiscoveryHttp as LiveHttp;
 
@@ -71,20 +68,12 @@ pub struct DiscoveryMetadata {
     pub epoch_seed: core_crypto::EpochSeed,
     /// Previous epoch id when the grace window is active.
     pub grace_epoch_id: Option<u64>,
-    /// Explorer nodes examined.
-    pub total_nodes_scanned: usize,
-    /// Explorer nodes fetched from Node Status.
-    pub explorer_nodes_fetched: usize,
-    /// Skimmed role/performance rows fetched from the Nym API.
-    pub skimmed_nodes_fetched: usize,
-    /// Nodes that passed bonded/stake/active-set/performance checks.
-    pub filtered_active_nodes: usize,
-    /// Nodes that passed bonded/stake/active-set/performance checks.
-    pub active_high_score_nodes: usize,
-    /// Valid announcements kept after Active Set / score filters, before collision drops.
-    pub valid_announcements_found: usize,
-    /// Unique announced blind relays kept after collision drops.
-    pub valid_blind_relays: usize,
+    /// Nym nodes whose description was read.
+    pub nodes_read: usize,
+    /// Usable relays in this epoch.
+    pub usable_relays: usize,
+    /// Nodes that announce a relay but are not used in this epoch, with the reason.
+    pub left_out: Vec<(u32, LeftOut)>,
 }
 
 impl DiscoveryMetadata {
@@ -164,8 +153,10 @@ async fn discover_inner(
     match report.discovered {
         Some(discovered) => Ok(discovered),
         None => Err(DiscoveryError::NoUsableRelays {
-            message: "no bonded, active, high-score Nym nodes announced a unique nym-blind relay"
-                .to_string(),
+            message: format!(
+                "found {} of at least {}",
+                report.metadata.usable_relays, config.min_relays
+            ),
             metadata: Box::new(report.metadata),
         }),
     }
@@ -177,8 +168,8 @@ async fn discover_report_inner(
 ) -> Result<DiscoveryReport, DiscoveryError> {
     config.validate()?;
     let epochs = resolve_epochs(config, http).await?;
-    let snapshot = fetch_directory(http, &config.nym_api_urls, &config.node_status_urls).await?;
-    let (relays, stats) = select_blind_relays(config, &snapshot)?;
+    let nodes = fetch_descriptions(http, &config.node_status_urls).await?;
+    let selection = select_blind_relays(config, http, &epochs.primary, &nodes).await?;
     let metadata = DiscoveryMetadata {
         latest_height: epochs.primary.latest_height,
         epoch_id: epochs.primary.epoch_id,
@@ -186,25 +177,31 @@ async fn discover_report_inner(
         boundary_block_hash: epochs.primary.boundary_block_hash,
         epoch_seed: epochs.primary.epoch_seed,
         grace_epoch_id: epochs.grace.as_ref().map(|g| g.epoch_id),
-        total_nodes_scanned: stats.total_nodes_scanned,
-        explorer_nodes_fetched: stats.explorer_nodes_fetched,
-        skimmed_nodes_fetched: stats.skimmed_nodes_fetched,
-        filtered_active_nodes: stats.filtered_active_nodes,
-        active_high_score_nodes: stats.active_high_score_nodes,
-        valid_announcements_found: stats.valid_announcements_found,
-        valid_blind_relays: stats.valid_blind_relays,
+        nodes_read: nodes.len(),
+        usable_relays: selection.relays.len(),
+        left_out: selection.left_out,
     };
 
-    if relays.is_empty() {
+    if selection.relays.len() < config.min_relays {
         return Ok(DiscoveryReport {
             metadata,
             discovered: None,
         });
     }
 
-    let primary = topology_from_epoch(&epochs.primary, relays.clone())?;
+    let primary = topology_from_epoch(&epochs.primary, selection.relays)?;
+    // The previous epoch has its own relays: another block decided who took part.
     let grace = match epochs.grace.as_ref() {
-        Some(prev) => Some(topology_from_epoch(prev, relays)?),
+        Some(previous) => {
+            let relays = select_blind_relays(config, http, previous, &nodes)
+                .await?
+                .relays;
+            if relays.len() < config.min_relays {
+                None
+            } else {
+                Some(topology_from_epoch(previous, relays)?)
+            }
+        }
         None => None,
     };
 

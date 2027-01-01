@@ -825,7 +825,7 @@ pub async fn cmd_relay(args: RelayArgs, nym_mode: NymMixnetMode) -> Result<(), S
         hex::encode(relay_node.epoch_seed().as_bytes())
     );
     println!("  Topology   : --relay {}={addr}", relay_node.relay_id());
-    println!("  Announce   : nym-blind:{}={addr}", relay_node.relay_id());
+    println!("  Announce   : nym-blind announce-line --nym-address {addr}");
     println!("READY");
     let _ = std::io::stdout().flush();
 

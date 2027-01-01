@@ -1,65 +1,95 @@
-//! `nym-blind:<relay_id>=<nym_address>` announcement parser.
+//! `nym-blind:<first epoch>=<nym address>` announcements in the description of a Nym node.
+//!
+//! The epoch is the trick that makes everybody switch together: an operator names a future
+//! epoch, so all peers have read the line long before it starts to count. To move a relay,
+//! the operator adds a second line and removes the old one after the change.
 
-use core_crypto::RelayId;
-
-/// Prefix of a blind-relay announcement line.
+/// Start of an announcement.
 pub const ANNOUNCE_PREFIX: &str = "nym-blind:";
 
-/// Format the exact line an operator should paste into `description.toml` `details`.
-pub fn format_announce_line(relay_id: RelayId, nym_address: &str) -> String {
-    format!("{ANNOUNCE_PREFIX}{relay_id}={}", nym_address.trim())
+/// One valid announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Announcement {
+    /// First epoch in which the address is used.
+    pub from_epoch: u64,
+    /// Nym address of the relay.
+    pub address: String,
 }
 
-/// Parse one trimmed line. Returns `None` when the line is unrelated or invalid.
-pub fn parse_nym_blind_announcement(line: &str) -> Option<(RelayId, String)> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix(ANNOUNCE_PREFIX)?;
-    let (relay_hex, address) = rest.split_once('=')?;
-    let relay_hex = relay_hex.trim();
-    let address = address.trim();
-    if relay_hex.len() != 64 || !relay_hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    if !is_valid_nym_address(address) {
-        return None;
-    }
-    let bytes = hex::decode(relay_hex).ok()?;
-    let arr: [u8; 32] = bytes.try_into().ok()?;
-    Some((RelayId::from_bytes(arr), address.to_string()))
+/// What a description says about one epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnouncedRelay {
+    /// No announcement at all.
+    None,
+    /// Only announcements for later epochs. The value is the nearest one.
+    Later(u64),
+    /// Two addresses for the same epoch. Peers could pick different ones, so none is used.
+    Ambiguous,
+    /// The address for this epoch.
+    Address(String),
 }
 
-/// Collect valid announcements from a node's `details` text.
+/// Format the text that an operator adds to the description of the node.
+pub fn format_announce_line(from_epoch: u64, nym_address: &str) -> String {
+    format!("{ANNOUNCE_PREFIX}{from_epoch}={}", nym_address.trim())
+}
+
+/// Parse one announcement. Returns `None` when the text is unrelated or invalid.
+pub fn parse_nym_blind_announcement(text: &str) -> Option<Announcement> {
+    let (epoch, address) = text.trim().strip_prefix(ANNOUNCE_PREFIX)?.split_once('=')?;
+    if !epoch.bytes().all(|b| b.is_ascii_digit()) || !is_valid_nym_address(address) {
+        return None;
+    }
+    Some(Announcement {
+        from_epoch: epoch.parse().ok()?,
+        address: address.to_string(),
+    })
+}
+
+/// Find the address that counts in `epoch_id`: the one with the latest start that has begun.
 ///
-/// Unrelated lines are ignored. Invalid `nym-blind:` lines are ignored.
-/// The returned vector preserves encounter order and may contain more than one
-/// valid line; callers apply the one-entry-per-node rule.
-pub fn parse_details_announcements(details: &str) -> Vec<(RelayId, String)> {
-    details
-        .lines()
+/// Announcements may stand anywhere in the text, separated by white space.
+pub fn announced_relay(details: &str, epoch_id: u64) -> AnnouncedRelay {
+    let all: Vec<Announcement> = details
+        .split_whitespace()
         .filter_map(parse_nym_blind_announcement)
-        .collect()
+        .collect();
+    let Some(from) = all
+        .iter()
+        .map(|a| a.from_epoch)
+        .filter(|from| *from <= epoch_id)
+        .max()
+    else {
+        return all
+            .iter()
+            .map(|a| a.from_epoch)
+            .min()
+            .map_or(AnnouncedRelay::None, AnnouncedRelay::Later);
+    };
+    let mut addresses = all
+        .into_iter()
+        .filter(|a| a.from_epoch == from)
+        .map(|a| a.address);
+    match addresses.next() {
+        Some(first) if addresses.all(|other| other == first) => AnnouncedRelay::Address(first),
+        _ => AnnouncedRelay::Ambiguous,
+    }
 }
 
 /// Strict Nym recipient address check: `base58(32).base58(32)@base58(32)`.
 pub fn is_valid_nym_address(address: &str) -> bool {
-    let Some((left, gateway)) = address.split_once('@') else {
+    let Some((client, gateway)) = address.split_once('@') else {
         return false;
     };
-    if left.contains('@') || gateway.contains('@') || gateway.contains('.') {
-        return false;
-    }
-    let Some((identity, encryption)) = left.split_once('.') else {
+    let Some((identity, encryption)) = client.split_once('.') else {
         return false;
     };
-    if identity.contains('.') || encryption.contains('.') {
-        return false;
-    }
-    is_base58_32(identity) && is_base58_32(encryption) && is_base58_32(gateway)
+    [identity, encryption, gateway]
+        .iter()
+        .all(|part| decode_key(part).is_some())
 }
 
-fn is_base58_32(part: &str) -> bool {
-    match bs58::decode(part).into_vec() {
-        Ok(bytes) => bytes.len() == 32,
-        Err(_) => false,
-    }
+/// Decode a base58 key of 32 bytes.
+pub(super) fn decode_key(text: &str) -> Option<[u8; 32]> {
+    bs58::decode(text).into_vec().ok()?.try_into().ok()
 }

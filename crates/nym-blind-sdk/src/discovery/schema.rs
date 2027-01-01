@@ -1,17 +1,10 @@
-//! JSON schemas confirmed against live Nyx / Nym / Node Status responses.
+//! JSON schemas confirmed against live Nyx and Node Status responses.
 //!
-//! Confirmed 2026-12-30:
 //! - `GET {rpc}/status` → JSON-RPC `result.sync_info.latest_block_height` (decimal string)
 //! - `GET {rpc}/block?height=N` → JSON-RPC `result.block_id.hash` (64 hex chars)
-//! - `GET {nym-api}/v1/nym-nodes/described` and `/v2/.../described` do **not** include
-//!   `description.toml` `details`
-//! - `GET {nym-api}/v1/nym-nodes/bonded` includes stake, not `details` / role / performance
-//! - `GET {node-status}/explorer/v3/nym-nodes?page=&size=` → `items[].description.details`,
-//!   `bonded`, `total_stake`, `identity_key`, `node_id`
-//! - `GET {nym-api}/v2/unstable/nym-nodes/skimmed` → `nodes.data[]` with `role` + `performance`
-//!
-//! `GET https://validator.nymtech.net/api/explorer/v3/nym-nodes` returned HTTP 404; the
-//! explorer route is served by the Node Status API, not the validator API.
+//! - `GET {rpc}/abci_query?path=&data=&height=N` → JSON-RPC `result.response.value` (base64)
+//! - `GET {node-status}/explorer/v3/nym-nodes?page=&size=` → `items[].node_id` and
+//!   `items[].description.details`
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -68,14 +61,6 @@ pub struct ExplorerPage {
 pub struct ExplorerNode {
     /// Mixnet contract node id.
     pub node_id: u32,
-    /// Base58 ed25519 identity.
-    pub identity_key: String,
-    /// Whether the node is currently bonded.
-    #[serde(default)]
-    pub bonded: bool,
-    /// Total stake as a decimal string (unym + rewards).
-    #[serde(default)]
-    pub total_stake: String,
     /// Operator description from `description.toml`.
     pub description: Option<NodeDescription>,
 }
@@ -88,50 +73,25 @@ pub struct NodeDescription {
     pub details: String,
 }
 
-/// Nym API `/v2/unstable/nym-nodes/skimmed` response.
+/// `/abci_query` result.
 #[derive(Debug, Deserialize)]
-pub struct SkimmedResponse {
-    /// Paginated skimmed nodes.
-    pub nodes: SkimmedNodes,
+pub struct AbciQueryResult {
+    /// Answer of the application.
+    pub response: AbciResponse,
 }
 
-/// Paginated skimmed node list. Live mainnet currently returns the full set in one page.
+/// Answer to one contract query.
 #[derive(Debug, Deserialize)]
-pub struct SkimmedNodes {
-    /// Pagination metadata.
+pub struct AbciResponse {
+    /// Zero on success.
     #[serde(default)]
-    pub pagination: Pagination,
-    /// Skimmed node rows.
+    pub code: u32,
+    /// Error text.
     #[serde(default)]
-    pub data: Vec<SkimmedNode>,
-}
-
-/// Pagination block used by Nym API list endpoints.
-#[derive(Debug, Default, Deserialize)]
-pub struct Pagination {
-    /// Total rows.
+    pub log: String,
+    /// Base64 protobuf.
     #[serde(default)]
-    pub total: usize,
-    /// Current page.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub page: u32,
-    /// Page size.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub size: usize,
-}
-
-/// Skimmed node row: role + performance, no `details`.
-#[derive(Debug, Deserialize)]
-pub struct SkimmedNode {
-    /// Mixnet contract node id.
-    pub node_id: u32,
-    /// Active-set role. Live values include `"Inactive"`, `"Standby"`, `"EntryGateway"`,
-    /// `"ExitGateway"`, and `{"Mixnode":{"layer":N}}`.
-    pub role: Value,
-    /// Last-24h performance. Live API encodes this as a decimal string (`"0.99"`).
-    pub performance: Value,
+    pub value: Option<String>,
 }
 
 /// Parse a JSON body that may be a raw object or a Tendermint JSON-RPC envelope.
@@ -157,28 +117,4 @@ pub fn parse_u64_value(value: &Value, field: &str) -> Result<u64, super::Discove
     Err(super::DiscoveryError::Rpc(format!(
         "{field} must be a u64 or decimal string"
     )))
-}
-
-/// Parse a performance score encoded as a JSON number or decimal string.
-pub fn parse_score(value: &Value) -> Option<f64> {
-    if let Some(n) = value.as_f64() {
-        return Some(n);
-    }
-    value.as_str()?.parse::<f64>().ok()
-}
-
-/// Whether a skimmed `role` value is in the active routing set.
-///
-/// Active means entry/exit gateway or mix layer 1/2/3. `Inactive` and `Standby` are rejected.
-pub fn role_is_active(role: &Value) -> bool {
-    if let Some(name) = role.as_str() {
-        return matches!(
-            name,
-            "EntryGateway" | "ExitGateway" | "entry" | "exit" | "gateway"
-        );
-    }
-    role.get("Mixnode")
-        .and_then(|m| m.get("layer"))
-        .and_then(Value::as_u64)
-        .is_some_and(|layer| (1..=3).contains(&layer))
 }

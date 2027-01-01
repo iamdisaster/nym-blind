@@ -51,7 +51,7 @@ export PATH="$PWD/target/release:$PATH"
 | `discover-topology` (or `discover`) | Yes | Find relays; experimental |
 | `keygen`, `pubkey` | No | Keys |
 | `sign-topology`, `merge-topology`, `verify-topology` | No | Signed topologies |
-| `announce-line` | No | Announcement line for a Nym node |
+| `announce-line` | Only without `--from-epoch` | Announcement line for a Nym node |
 
 `nym-blind <command> --help` lists every option.
 
@@ -291,35 +291,35 @@ Options: `--bytes` (32768), `--gateways` (1), `--surbs-per-frame` (1).
 
 ## Discovery
 
-> **Experimental, and not usable on the live network yet**, because Nym nodes do not publish the announcements it needs.
+> **Experimental.** No operator of a Nym node announces a relay yet, so on the live network it finds none.
 
 ```bash
 nym-blind discover-topology --out unsigned_topology.json
 ```
 
-It reads the epoch from the Nyx chain and the relays from the descriptions of Nym nodes. The summary goes to standard error, the topology to standard output or to `--out`. [How it works](../nym-blind-sdk/sdk.md#discovery).
+It finds the relays that operators of Nym nodes announce, and everybody who runs it in the same epoch gets the same file. The summary goes to standard error, with the reason for each announced relay that is not used. The topology goes to standard output or to `--out`. [How it works](../nym-blind-sdk/sdk.md#discovery).
 
 | Option | Default |
 | --- | --- |
-| `--nyx-rpc <url>` | `https://rpc.nymtech.net` |
-| `--nym-api <url>` | `https://validator.nymtech.net/api` |
+| `--nyx-rpc <url>` | `https://rpc.nymtech.net`. With several, all that answer must agree |
 | `--node-status <url>` | `https://mainnet-node-status-api.nymtech.cc` |
 | `--epoch-blocks <n>` | 100000 |
 | `--grace-blocks <n>` | 14400 |
+| `--min-stake <NYM>` | 100000 |
 | `--min-performance <0..1>` | 0.9 |
-| `--allow-inactive` | Off |
+| `--min-relays <n>` | 4. With fewer, the command fails |
 | `--out <file>` | Standard output |
 | `--out-grace <file>` | None. Fails outside the grace period |
 
-The URL options can be repeated. The requests do **not** go through the mixnet, so the servers see your IP address.
+The URL options can be repeated. People who want to meet must use the same epoch length, stake and score. The requests do **not** go through the mixnet, so the servers see your IP address.
 
-A node operator announces a relay with the line printed by:
+An operator adds the line that this command prints to the description of the Nym node:
 
 ```bash
-nym-blind announce-line --relay-id <64 hex> --nym-address <address>
+nym-blind announce-line --nym-address <address of the relay>
 ```
 
-The command does not check the address. Discovery ignores lines with an invalid one.
+It counts from the **next** epoch, so that everybody has seen it by then. `--from-epoch <n>` names another one. To move a relay, add a second line, and remove the old one after the change.
 
 ## Logs, environment and exit codes
 

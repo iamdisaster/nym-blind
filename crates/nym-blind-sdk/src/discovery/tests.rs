@@ -1,69 +1,159 @@
-use super::directory::DirectorySnapshot;
-use super::filter::select_blind_relays;
-use super::schema::{ExplorerNode, NodeDescription};
+use base64::Engine as _;
+use core_crypto::RelayId;
+use serde_json::{json, Value};
+use transport::{load_unsigned_topology_json, unsigned_topology_to_json};
+
+use super::chain::parse_fixed;
 use super::*;
 use crate::node::BlindNodeBuilder;
-use core_crypto::RelayId;
-use transport::{
-    load_unsigned_topology_json, unsigned_topology_to_json, DEFAULT_UNSIGNED_POW_BITS,
-    DEFAULT_UNSIGNED_POW_BUCKET_SECS,
-};
+
+fn key(seed: u8) -> String {
+    bs58::encode([seed; 32]).into_string()
+}
 
 fn nym_addr(seed: u8) -> String {
-    let identity = bs58::encode([seed; 32]).into_string();
-    let encryption = bs58::encode([seed.wrapping_add(1); 32]).into_string();
-    let gateway = bs58::encode([seed.wrapping_add(2); 32]).into_string();
-    format!("{identity}.{encryption}@{gateway}")
-}
-
-fn relay_hex(seed: u8) -> String {
-    hex::encode([seed; 32])
-}
-
-fn explorer_node(
-    node_id: u32,
-    identity: &str,
-    bonded: bool,
-    stake: &str,
-    details: &str,
-) -> ExplorerNode {
-    ExplorerNode {
-        node_id,
-        identity_key: identity.to_string(),
-        bonded,
-        total_stake: stake.to_string(),
-        description: Some(NodeDescription {
-            details: details.to_string(),
-        }),
-    }
-}
-
-fn skimmed_map(
-    rows: &[(u32, serde_json::Value, Option<f64>)],
-) -> std::collections::HashMap<u32, super::directory::SkimmedView> {
-    rows.iter()
-        .map(|(id, role, perf)| {
-            (
-                *id,
-                directory::SkimmedView {
-                    role: role.clone(),
-                    performance: *perf,
-                },
-            )
-        })
-        .collect()
+    format!(
+        "{}.{}@{}",
+        key(seed),
+        key(seed.wrapping_add(1)),
+        key(seed.wrapping_add(2))
+    )
 }
 
 fn test_config() -> DiscoveryConfig {
     DiscoveryConfig {
         nyx_rpc_urls: vec!["http://rpc.test".to_string()],
-        nym_api_urls: vec!["http://nym-api.test".to_string()],
         node_status_urls: vec!["http://node-status.test".to_string()],
+        mixnet_contract: "n1mixnet".to_string(),
+        performance_contract: "n1performance".to_string(),
         epoch_blocks: 100,
         grace_blocks: 10,
-        min_performance_score: 0.90,
-        require_active_set: true,
+        min_relays: 2,
+        ..DiscoveryConfig::default()
     }
+}
+
+/// A Nym node as the chain and the directory show it.
+#[derive(Clone)]
+struct Node {
+    id: u32,
+    owner: String,
+    identity: u8,
+    stake_nym: u64,
+    score: &'static str,
+    details: String,
+}
+
+/// A node that may take part, with a relay that counts from epoch 1.
+fn good(id: u32, identity: u8) -> Node {
+    Node {
+        id,
+        owner: format!("owner-{id}"),
+        identity,
+        stake_nym: 100_000,
+        score: "0.9",
+        details: format_announce_line(1, &nym_addr(identity)),
+    }
+}
+
+const SCORING_EPOCH: u64 = 500;
+
+fn contract_answer(answer: &Value) -> String {
+    let data = answer.to_string();
+    let mut raw = vec![0x0A];
+    let mut len = data.len();
+    while len >= 0x80 {
+        raw.push((len & 0x7F) as u8 | 0x80);
+        len >>= 7;
+    }
+    raw.push(len as u8);
+    raw.extend_from_slice(data.as_bytes());
+    let value = base64::engine::general_purpose::STANDARD.encode(raw);
+    json!({ "result": { "response": { "code": 0, "log": "", "value": value } } }).to_string()
+}
+
+/// Write what the chain says about `nodes` at block `height`.
+fn add_chain(http: &mut MapDiscoveryHttp, rpc: &str, height: u64, nodes: &[Node]) {
+    http.insert(
+        contract_query_url(
+            rpc,
+            "n1performance",
+            &json!({ "last_submitted_measurement": {} }),
+            height,
+        ),
+        contract_answer(&json!({ "data": { "epoch_id": SCORING_EPOCH } })),
+    );
+    for node in nodes {
+        http.insert(
+            contract_query_url(
+                rpc,
+                "n1mixnet",
+                &json!({ "get_nym_node_details": { "node_id": node.id } }),
+                height,
+            ),
+            contract_answer(&json!({ "node_id": node.id, "details": {
+                "bond_information": {
+                    "owner": node.owner,
+                    "is_unbonding": false,
+                    "node": { "identity_key": key(node.identity) }
+                },
+                "rewarding_details": {
+                    "operator": "1000000.987654321",
+                    "delegates": format!("{}.5", u128::from(node.stake_nym) * 1_000_000 - 1_000_000)
+                }
+            } })),
+        );
+        let scores: Vec<Value> = (SCORING_EPOCH - 24..SCORING_EPOCH)
+            .map(|epoch| json!({ "epoch_id": epoch, "score": node.score }))
+            .collect();
+        http.insert(
+            contract_query_url(
+                rpc,
+                "n1performance",
+                &json!({ "node_performance_paged": {
+                    "node_id": node.id, "start_after": SCORING_EPOCH - 25, "limit": 24 } }),
+                height,
+            ),
+            contract_answer(&json!({ "node_id": node.id, "performance": scores })),
+        );
+    }
+}
+
+fn add_directory(http: &mut MapDiscoveryHttp, nodes: &[Node]) {
+    let items: Vec<Value> = nodes
+        .iter()
+        .map(|n| json!({ "node_id": n.id, "description": { "details": n.details } }))
+        .collect();
+    http.insert(
+        explorer_page_url("http://node-status.test", 0, EXPLORER_PAGE_SIZE),
+        json!({ "page": 0, "size": 100, "total": items.len(), "items": items }).to_string(),
+    );
+}
+
+/// Epoch 2 began at block 200; the newest block is `latest`.
+fn network(latest: u64, nodes: &[Node]) -> MapDiscoveryHttp {
+    let mut http = MapDiscoveryHttp::new();
+    http.insert("http://rpc.test/status", rpc_status(latest));
+    http.insert("http://rpc.test/block?height=200", rpc_block(0xAA));
+    http.insert("http://rpc.test/block?height=100", rpc_block(0xBB));
+    add_chain(&mut http, "http://rpc.test", 200, nodes);
+    add_directory(&mut http, nodes);
+    http
+}
+
+async fn report(http: &MapDiscoveryHttp) -> DiscoveryReport {
+    discover_unsigned_topology_report_with(&test_config(), http)
+        .await
+        .unwrap()
+}
+
+fn rpc_status(height: u64) -> String {
+    format!(r#"{{"jsonrpc":"2.0","result":{{"sync_info":{{"latest_block_height":"{height}"}}}}}}"#)
+}
+
+fn rpc_block(hash_byte: u8) -> String {
+    let hash = hex::encode_upper([hash_byte; 32]);
+    format!(r#"{{"jsonrpc":"2.0","result":{{"block_id":{{"hash":"{hash}"}}}}}}"#)
 }
 
 #[test]
@@ -98,332 +188,277 @@ fn decode_block_hash_accepts_uppercase_tendermint_hex() {
 }
 
 #[test]
-fn parser_accepts_valid_line_inside_noisy_details() {
-    let addr = nym_addr(7);
-    let details = format!(
-        "operator notes\n  nym-blind:{}={}  \nunrelated=text\n",
-        relay_hex(0x11),
-        addr
-    );
-    let parsed = parse_details_announcements(&details);
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].0, RelayId::from_bytes([0x11; 32]));
-    assert_eq!(parsed[0].1, addr);
-}
-
-#[test]
-fn parser_rejects_invalid_hex_and_invalid_address() {
-    let addr = nym_addr(8);
-    assert!(
-        parse_nym_blind_announcement(&format!("nym-blind:zz{}={addr}", "11".repeat(31))).is_none()
-    );
-    assert!(
-        parse_nym_blind_announcement(&format!("nym-blind:{}=not-a-nym-address", relay_hex(1)))
-            .is_none()
-    );
-    assert!(parse_nym_blind_announcement("nym-blind:short=abc").is_none());
-    assert!(!is_valid_nym_address("foo.bar@baz"));
-    assert!(is_valid_nym_address(&addr));
-}
-
-#[test]
-fn format_announce_line_matches_parser() {
-    let addr = nym_addr(9);
-    let line = format_announce_line(RelayId::from_bytes([0x22; 32]), &addr);
-    assert_eq!(line, format!("nym-blind:{}={addr}", relay_hex(0x22)));
-    let parsed = parse_nym_blind_announcement(&line).unwrap();
-    assert_eq!(parsed.0, RelayId::from_bytes([0x22; 32]));
-    assert_eq!(parsed.1, addr);
-}
-
-#[test]
-fn filter_rejects_multi_line_nodes_low_score_inactive_and_collisions() {
-    let config = test_config();
-    let addr_a = nym_addr(10);
-    let addr_b = nym_addr(20);
-    let addr_c = nym_addr(30);
-    let addr_d = nym_addr(40);
-    let addr_e = nym_addr(50);
-
-    let snapshot = DirectorySnapshot {
-        explorer: vec![
-            explorer_node(
-                1,
-                "id-a",
-                true,
-                "1000",
-                &format!("hello\nnym-blind:{}={addr_a}\n", relay_hex(0xA1)),
-            ),
-            explorer_node(
-                2,
-                "id-b",
-                true,
-                "1000",
-                &format!(
-                    "nym-blind:{}={addr_b}\nnym-blind:{}={addr_c}\n",
-                    relay_hex(0xB2),
-                    relay_hex(0xB3)
-                ),
-            ),
-            explorer_node(
-                3,
-                "id-c",
-                true,
-                "1000",
-                &format!("nym-blind:{}={addr_c}\n", relay_hex(0xC3)),
-            ),
-            explorer_node(
-                4,
-                "id-d",
-                true,
-                "1000",
-                &format!("nym-blind:{}={addr_d}\n", relay_hex(0xA1)),
-            ),
-            explorer_node(
-                5,
-                "id-e",
-                false,
-                "1000",
-                &format!("nym-blind:{}={addr_e}\n", relay_hex(0xE5)),
-            ),
-        ],
-        skimmed: skimmed_map(&[
-            (1, serde_json::json!("EntryGateway"), Some(0.99)),
-            (2, serde_json::json!({"Mixnode": {"layer": 1}}), Some(0.95)),
-            (3, serde_json::json!("Inactive"), Some(0.99)),
-            (4, serde_json::json!("ExitGateway"), Some(0.50)),
-            (5, serde_json::json!("EntryGateway"), Some(0.99)),
-        ]),
-    };
-
-    // Node 1 is the only survivor: node 2 has two valid lines, node 3 is inactive,
-    // node 4 is below the score floor (and would also collide on relay_id with node 1),
-    // node 5 is unbonded.
-    let (relays, stats) = select_blind_relays(&config, &snapshot).unwrap();
-    assert_eq!(stats.total_nodes_scanned, 5);
-    assert_eq!(stats.explorer_nodes_fetched, 5);
-    assert_eq!(stats.skimmed_nodes_fetched, 5);
-    assert_eq!(stats.active_high_score_nodes, 2);
-    assert_eq!(relays.len(), 1);
-    assert_eq!(relays[0].relay_id, RelayId::from_bytes([0xA1; 32]));
-    assert_eq!(relays[0].address.as_str(), addr_a);
-}
-
-#[test]
-fn filter_drops_duplicate_relay_id_and_sorts_canonically() {
-    let config = test_config();
-    let addr_a = nym_addr(11);
-    let addr_b = nym_addr(21);
-    let addr_c = nym_addr(31);
-    let snapshot = DirectorySnapshot {
-        explorer: vec![
-            explorer_node(
-                3,
-                "id-c",
-                true,
-                "9",
-                &format!("nym-blind:{}={addr_c}\n", relay_hex(0x33)),
-            ),
-            explorer_node(
-                1,
-                "id-a",
-                true,
-                "9",
-                &format!("nym-blind:{}={addr_a}\n", relay_hex(0x11)),
-            ),
-            explorer_node(
-                2,
-                "id-b",
-                true,
-                "9",
-                &format!("nym-blind:{}={addr_b}\n", relay_hex(0x11)),
-            ),
-        ],
-        skimmed: skimmed_map(&[
-            (1, serde_json::json!("EntryGateway"), Some(0.99)),
-            (2, serde_json::json!("ExitGateway"), Some(0.99)),
-            (3, serde_json::json!({"Mixnode": {"layer": 2}}), Some(0.91)),
-        ]),
-    };
-    let (relays, _) = select_blind_relays(&config, &snapshot).unwrap();
-    assert_eq!(relays.len(), 1);
-    assert_eq!(relays[0].relay_id, RelayId::from_bytes([0x33; 32]));
-}
-
-#[test]
-fn inactive_sybil_copying_honest_announcement_cannot_knock_honest_node_out() {
-    let config = test_config();
-    let honest_addr = nym_addr(14);
-    let snapshot = DirectorySnapshot {
-        explorer: vec![
-            explorer_node(
-                1,
-                "honest",
-                true,
-                "100000000",
-                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
-            ),
-            explorer_node(
-                2,
-                "sybil-inactive",
-                true,
-                "100",
-                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
-            ),
-            explorer_node(
-                3,
-                "sybil-unbonded",
-                false,
-                "100",
-                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
-            ),
-            explorer_node(
-                4,
-                "sybil-low-score",
-                true,
-                "100",
-                &format!("nym-blind:{}={honest_addr}\n", relay_hex(0xA1)),
-            ),
-        ],
-        skimmed: skimmed_map(&[
-            (1, serde_json::json!("EntryGateway"), Some(0.99)),
-            (2, serde_json::json!("Inactive"), Some(0.99)),
-            (3, serde_json::json!("EntryGateway"), Some(0.99)),
-            (4, serde_json::json!("ExitGateway"), Some(0.10)),
-        ]),
-    };
-
-    let (relays, stats) = select_blind_relays(&config, &snapshot).unwrap();
-    assert_eq!(stats.active_high_score_nodes, 1);
-    assert_eq!(stats.valid_announcements_found, 1);
-    assert_eq!(relays.len(), 1);
-    assert_eq!(relays[0].relay_id, RelayId::from_bytes([0xA1; 32]));
-    assert_eq!(relays[0].address.as_str(), honest_addr);
-}
-
-#[test]
-fn filter_canonical_sort_orders_surviving_relays_by_relay_id() {
-    let config = test_config();
-    let addr_hi = nym_addr(12);
-    let addr_lo = nym_addr(22);
-    let snapshot = DirectorySnapshot {
-        explorer: vec![
-            explorer_node(
-                1,
-                "id-hi",
-                true,
-                "9",
-                &format!("nym-blind:{}={addr_hi}\n", relay_hex(0xEE)),
-            ),
-            explorer_node(
-                2,
-                "id-lo",
-                true,
-                "9",
-                &format!("nym-blind:{}={addr_lo}\n", relay_hex(0x01)),
-            ),
-        ],
-        skimmed: skimmed_map(&[
-            (1, serde_json::json!("EntryGateway"), Some(0.99)),
-            (2, serde_json::json!("ExitGateway"), Some(0.99)),
-        ]),
-    };
-    let (relays, stats) = select_blind_relays(&config, &snapshot).unwrap();
-    assert_eq!(stats.valid_blind_relays, 2);
-    assert_eq!(relays[0].relay_id, RelayId::from_bytes([0x01; 32]));
-    assert_eq!(relays[1].relay_id, RelayId::from_bytes([0xEE; 32]));
-}
-
-fn rpc_status(height: u64) -> String {
-    format!(r#"{{"jsonrpc":"2.0","result":{{"sync_info":{{"latest_block_height":"{height}"}}}}}}"#)
-}
-
-fn rpc_block(hash_byte: u8) -> String {
-    let hash = hex::encode_upper([hash_byte; 32]);
-    format!(r#"{{"jsonrpc":"2.0","result":{{"block_id":{{"hash":"{hash}"}}}}}}"#)
-}
-
-fn explorer_page(nodes: &[ExplorerNode]) -> String {
-    let items: Vec<serde_json::Value> = nodes
-        .iter()
-        .map(|node| {
-            serde_json::json!({
-                "node_id": node.node_id,
-                "identity_key": node.identity_key,
-                "bonded": node.bonded,
-                "total_stake": node.total_stake,
-                "description": {
-                    "details": node.description.as_ref().map(|d| d.details.clone()).unwrap_or_default()
-                }
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "page": 0,
-        "size": items.len(),
-        "total": items.len(),
-        "items": items
-    })
-    .to_string()
-}
-
-fn skimmed_page(rows: &[(u32, serde_json::Value, &str)]) -> String {
-    let data: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|(id, role, perf)| {
-            serde_json::json!({
-                "node_id": id,
-                "role": role,
-                "performance": perf
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "nodes": {
-            "pagination": { "total": data.len(), "page": 0, "size": data.len() },
-            "data": data
-        }
-    })
-    .to_string()
-}
-
-fn fixture_http(latest: u64, include_prev_boundary: bool) -> MapDiscoveryHttp {
-    let mut http = MapDiscoveryHttp::new();
-    http.insert("http://rpc.test/status", rpc_status(latest));
-    http.insert("http://rpc.test/block?height=200", rpc_block(0xAA));
-    if include_prev_boundary {
-        http.insert("http://rpc.test/block?height=100", rpc_block(0xBB));
+fn fixed_point_numbers_are_cut_not_rounded() {
+    assert_eq!(parse_fixed("0.9999999", 6), Some(999_999));
+    assert_eq!(parse_fixed("1", 6), Some(1_000_000));
+    assert_eq!(parse_fixed("28787352600.528216", 0), Some(28_787_352_600));
+    for wrong in ["", ".5", "-1", "1e3", "1.2.3", "NaN"] {
+        assert_eq!(parse_fixed(wrong, 6), None, "{wrong}");
     }
-    let addr_a = nym_addr(13);
-    let addr_b = nym_addr(23);
-    let nodes = vec![
-        explorer_node(
-            2,
-            "id-b",
-            true,
-            "5000",
-            &format!("notes\nnym-blind:{}={addr_b}\n", relay_hex(0xBB)),
-        ),
-        explorer_node(
-            1,
-            "id-a",
-            true,
-            "5000",
-            &format!("nym-blind:{}={addr_a}\n", relay_hex(0xAA)),
-        ),
+}
+
+#[test]
+fn contract_question_is_encoded_like_the_live_one() {
+    // Protobuf: field 1 is the contract, field 2 the question.
+    let url = contract_query_url(
+        "https://rpc.example/",
+        "n1abc",
+        &json!({ "a": {} }),
+        27_200_000,
+    );
+    assert_eq!(
+        url,
+        "https://rpc.example/abci_query?path=%22%2Fcosmwasm.wasm.v1.Query%2FSmartContractState%22\
+         &data=0x0a056e3161626312087b2261223a7b7d7d&height=27200000&prove=false"
+    );
+}
+
+#[test]
+fn announcement_round_trip_and_invalid_ones() {
+    let line = format_announce_line(274, &nym_addr(9));
+    assert_eq!(
+        parse_nym_blind_announcement(&line),
+        Some(Announcement {
+            from_epoch: 274,
+            address: nym_addr(9)
+        })
+    );
+    let good = nym_addr(8);
+    for wrong in [
+        format!("nym-blind:={good}"),
+        format!("nym-blind:+5={good}"),
+        format!("nym-blind:99999999999999999999999={good}"),
+        "nym-blind:5=foo.bar@baz".to_string(),
+        format!("nym-blind:5={good}@x"),
+        format!("blind:5={good}"),
+    ] {
+        assert_eq!(parse_nym_blind_announcement(&wrong), None, "{wrong}");
+    }
+}
+
+#[test]
+fn an_announcement_counts_from_its_epoch_and_replaces_the_older_one() {
+    let (old, new) = (nym_addr(1), nym_addr(2));
+    let details = format!(
+        "Run by Anna. {} and\n{}\nbye",
+        format_announce_line(5, &old),
+        format_announce_line(8, &new)
+    );
+    assert_eq!(announced_relay(&details, 4), AnnouncedRelay::Later(5));
+    assert_eq!(
+        announced_relay(&details, 5),
+        AnnouncedRelay::Address(old.clone())
+    );
+    assert_eq!(
+        announced_relay(&details, 7),
+        AnnouncedRelay::Address(old.clone())
+    );
+    assert_eq!(
+        announced_relay(&details, 8),
+        AnnouncedRelay::Address(new.clone())
+    );
+    assert_eq!(announced_relay("nothing here", 8), AnnouncedRelay::None);
+
+    let both = format!(
+        "{} {}",
+        format_announce_line(5, &old),
+        format_announce_line(5, &new)
+    );
+    assert_eq!(announced_relay(&both, 6), AnnouncedRelay::Ambiguous);
+    let twice = format!(
+        "{} {}",
+        format_announce_line(5, &old),
+        format_announce_line(5, &old)
+    );
+    assert_eq!(announced_relay(&twice, 6), AnnouncedRelay::Address(old));
+}
+
+#[tokio::test]
+async fn only_nodes_with_stake_and_score_take_part_and_the_reasons_are_told() {
+    let low_stake = Node {
+        stake_nym: 99_999,
+        ..good(3, 0x03)
+    };
+    let low_score = Node {
+        score: "0.899999",
+        ..good(4, 0x04)
+    };
+    let same_owner = Node {
+        owner: "owner-1".to_string(),
+        ..good(5, 0x05)
+    };
+    let waits = Node {
+        details: format_announce_line(3, &nym_addr(6)),
+        ..good(6, 0x06)
+    };
+    let silent = Node {
+        details: "Hello".to_string(),
+        ..good(7, 0x07)
+    };
+    let nodes = [
+        good(1, 0x11),
+        good(2, 0x22),
+        low_stake,
+        low_score,
+        same_owner,
+        waits,
+        silent,
     ];
+    let mut http = network(250, &nodes);
     http.insert(
-        explorer_page_url("http://node-status.test", 0, EXPLORER_PAGE_SIZE),
-        explorer_page(&nodes),
+        contract_query_url(
+            "http://rpc.test",
+            "n1mixnet",
+            &json!({ "get_nym_node_details": { "node_id": 2 } }),
+            200,
+        ),
+        contract_answer(&json!({ "node_id": 2, "details": null })),
     );
-    http.insert(
-        skimmed_page_url("http://nym-api.test", 0, SKIMMED_PAGE_SIZE),
-        skimmed_page(&[
-            (1, serde_json::json!("EntryGateway"), "0.99"),
-            (2, serde_json::json!({"Mixnode": {"layer": 3}}), "0.97"),
-        ]),
+
+    let report = report(&http).await;
+    assert_eq!(report.metadata.nodes_read, 7);
+    assert_eq!(report.metadata.usable_relays, 1);
+    assert_eq!(
+        report.metadata.left_out,
+        vec![
+            (2, LeftOut::NotBonded),
+            (3, LeftOut::LowStake(99_999)),
+            (4, LeftOut::LowScore(899_999)),
+            (5, LeftOut::SameOwner(1)),
+            (6, LeftOut::Waits(3)),
+        ]
     );
-    http
+    assert!(report.discovered.is_none(), "one relay is below min_relays");
+    let err = discover_unsigned_topology_with(&test_config(), &http)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("found 1 of at least 2"), "{err}");
+}
+
+#[tokio::test]
+async fn the_same_epoch_gives_the_same_topology_at_any_time() {
+    let nodes = [good(1, 0x33), good(2, 0x11), good(3, 0x22)];
+    let early = report(&network(215, &nodes)).await.discovered.unwrap();
+    // Later in the epoch the directory lists the nodes in another order, one operator has
+    // announced a change for the next epoch, and a new node has appeared.
+    let mut later = [
+        nodes[2].clone(),
+        nodes[0].clone(),
+        nodes[1].clone(),
+        good(9, 0x44),
+    ];
+    later[1].details += &format!(" {}", format_announce_line(3, &nym_addr(0x77)));
+    later[3].details = format_announce_line(3, &nym_addr(0x44));
+    let late = report(&network(299, &later)).await.discovered.unwrap();
+
+    let json = unsigned_topology_to_json(&early.primary).unwrap();
+    assert_eq!(json, unsigned_topology_to_json(&late.primary).unwrap());
+    let ids: Vec<RelayId> = early.primary.relays().iter().map(|r| r.relay_id).collect();
+    assert_eq!(
+        ids,
+        [0x11, 0x22, 0x33].map(|b| RelayId::from_bytes([b; 32]))
+    );
+    assert!(early.grace.is_none());
+}
+
+#[tokio::test]
+async fn copying_an_announcement_neither_removes_nor_renames_the_honest_relay() {
+    let thief = Node {
+        details: good(1, 0x11).details,
+        ..good(8, 0x66)
+    };
+    let found = report(&network(250, &[good(1, 0x11), good(2, 0x22), thief]))
+        .await
+        .discovered
+        .unwrap();
+    let honest = RelayId::from_bytes([0x11; 32]);
+    assert_eq!(
+        found
+            .primary
+            .address_of(&honest)
+            .map(|a| a.as_str().to_string()),
+        Some(nym_addr(0x11))
+    );
+}
+
+#[tokio::test]
+async fn the_grace_epoch_has_its_own_relays_and_the_result_loads() {
+    let mut nodes = [good(1, 0x11), good(2, 0x22), good(3, 0x33)];
+    nodes[2].details = format_announce_line(2, &nym_addr(0x33));
+    let mut http = network(205, &nodes);
+    add_chain(&mut http, "http://rpc.test", 100, &nodes);
+    let found = discover_unsigned_topology_with(&test_config(), &http)
+        .await
+        .unwrap();
+    assert!(found.metadata.grace_active());
+    assert_eq!((found.primary.epoch_id(), found.primary.len()), (2, 3));
+    let grace = found.grace.as_ref().unwrap();
+    assert_eq!((grace.epoch_id(), grace.len()), (1, 2));
+    assert_eq!(grace.epoch_seed(), derive_epoch_seed(1, 100, &[0xBB; 32]));
+
+    let load = |t| load_unsigned_topology_json(&unsigned_topology_to_json(t).unwrap()).unwrap();
+    assert!(BlindNodeBuilder::new()
+        .ephemeral_identity()
+        .unsigned_topology(load(&found.primary))
+        .grace_topology(load(grace))
+        .validate_offline()
+        .is_ok());
+}
+
+/// Serves the same list, but sorted anew after the first page of the first pass.
+struct Resorting(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl DiscoveryHttp for Resorting {
+    async fn get_text(&self, url: &str) -> Result<String, DiscoveryError> {
+        let count = 3 * EXPLORER_PAGE_SIZE as usize;
+        let asked = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let page = (0..4)
+            .find(|p| url == explorer_page_url("http://node-status.test", *p, EXPLORER_PAGE_SIZE));
+        let start = page.unwrap() as usize * EXPLORER_PAGE_SIZE as usize;
+        let items: Vec<Value> = (start..count.min(start + EXPLORER_PAGE_SIZE as usize))
+            .map(|i| if asked == 0 { i } else { count - 1 - i })
+            .map(|id| json!({ "node_id": id, "description": null }))
+            .collect();
+        Ok(json!({ "total": count, "items": items }).to_string())
+    }
+}
+
+#[tokio::test]
+async fn all_nodes_are_read_although_the_server_sorts_them_anew() {
+    let http = Resorting(std::sync::atomic::AtomicUsize::new(0));
+    let nodes = fetch_descriptions(&http, &["http://node-status.test".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 3 * EXPLORER_PAGE_SIZE as usize);
+    assert_eq!(http.0.into_inner(), 6, "two passes of three pages");
+}
+
+#[tokio::test]
+async fn servers_that_disagree_about_a_node_stop_discovery() {
+    let nodes = [good(1, 0x11), good(2, 0x22)];
+    let mut http = network(250, &nodes);
+    http.insert("http://liar.test/status", rpc_status(250));
+    http.insert("http://liar.test/block?height=200", rpc_block(0xAA));
+    let richer = [
+        Node {
+            stake_nym: 500_000,
+            ..good(1, 0x11)
+        },
+        good(2, 0x22),
+    ];
+    add_chain(&mut http, "http://liar.test", 200, &richer);
+    let mut config = test_config();
+    config.nyx_rpc_urls.push("http://liar.test".to_string());
+    let err = discover_unsigned_topology_with(&config, &http)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("disagree"), "{err}");
+
+    config.nyx_rpc_urls[1] = "http://down.test".to_string();
+    assert!(discover_unsigned_topology_with(&config, &http)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
@@ -464,115 +499,4 @@ async fn resolve_epochs_activates_and_expires_grace_window() {
     let pair = resolve_epochs(&config, &expired).await.unwrap();
     assert_eq!(pair.primary.latest_height, 210);
     assert!(pair.grace.is_none());
-}
-
-#[tokio::test]
-async fn discover_unsigned_topology_e2e_loads_via_builder_and_cli_json() {
-    let config = test_config();
-    let http = fixture_http(205, true);
-    let discovered = discover_unsigned_topology_with(&config, &http)
-        .await
-        .unwrap();
-
-    assert_eq!(discovered.metadata.latest_height, 205);
-    assert_eq!(discovered.metadata.epoch_id, 2);
-    assert_eq!(discovered.metadata.boundary_height, 200);
-    assert_eq!(discovered.metadata.boundary_block_hash, [0xAA; 32]);
-    assert_eq!(discovered.metadata.grace_epoch_id, Some(1));
-    assert_eq!(discovered.metadata.total_nodes_scanned, 2);
-    assert_eq!(discovered.metadata.explorer_nodes_fetched, 2);
-    assert_eq!(discovered.metadata.skimmed_nodes_fetched, 2);
-    assert_eq!(discovered.metadata.active_high_score_nodes, 2);
-    assert_eq!(discovered.metadata.valid_announcements_found, 2);
-    assert_eq!(discovered.metadata.valid_blind_relays, 2);
-    assert_eq!(
-        discovered.metadata.epoch_seed,
-        derive_epoch_seed(2, 200, &[0xAA; 32])
-    );
-    assert!(discovered.metadata.grace_active());
-    assert_eq!(discovered.primary.epoch_id(), 2);
-    assert_eq!(
-        discovered.primary.pow_bucket_secs(),
-        DEFAULT_UNSIGNED_POW_BUCKET_SECS
-    );
-    assert_eq!(
-        discovered.primary.default_pow_bits(),
-        DEFAULT_UNSIGNED_POW_BITS
-    );
-    assert_eq!(
-        discovered.primary.relays()[0].relay_id,
-        RelayId::from_bytes([0xAA; 32])
-    );
-    assert_eq!(
-        discovered.primary.relays()[1].relay_id,
-        RelayId::from_bytes([0xBB; 32])
-    );
-
-    let grace = discovered.grace.as_ref().unwrap();
-    assert_eq!(grace.epoch_id(), 1);
-    assert_eq!(grace.relays().len(), 2);
-    assert_eq!(grace.epoch_seed(), derive_epoch_seed(1, 100, &[0xBB; 32]));
-
-    let json = unsigned_topology_to_json(&discovered.primary).unwrap();
-    let loaded = load_unsigned_topology_json(&json).unwrap();
-    assert_eq!(loaded.epoch_id(), discovered.primary.epoch_id());
-    assert_eq!(loaded.epoch_seed(), discovered.primary.epoch_seed());
-    assert_eq!(loaded.len(), 2);
-
-    let grace_json = unsigned_topology_to_json(grace).unwrap();
-    let loaded_grace = load_unsigned_topology_json(&grace_json).unwrap();
-    assert_eq!(loaded_grace.epoch_id(), 1);
-
-    let validated = BlindNodeBuilder::new()
-        .ephemeral_identity()
-        .unsigned_topology(loaded)
-        .grace_topology(loaded_grace)
-        .validate_offline();
-    assert!(validated.is_ok());
-}
-
-#[tokio::test]
-async fn discover_report_keeps_diagnostics_when_no_announcements_survive() {
-    let config = test_config();
-    let mut http = MapDiscoveryHttp::new();
-    http.insert("http://rpc.test/status", rpc_status(250));
-    http.insert("http://rpc.test/block?height=200", rpc_block(0xAA));
-    let nodes = vec![explorer_node(
-        1,
-        "id-a",
-        true,
-        "5000",
-        "no announcement here",
-    )];
-    http.insert(
-        explorer_page_url("http://node-status.test", 0, EXPLORER_PAGE_SIZE),
-        explorer_page(&nodes),
-    );
-    http.insert(
-        skimmed_page_url("http://nym-api.test", 0, SKIMMED_PAGE_SIZE),
-        skimmed_page(&[(1, serde_json::json!("EntryGateway"), "0.99")]),
-    );
-
-    let report = discover_unsigned_topology_report_with(&config, &http)
-        .await
-        .unwrap();
-    assert!(report.discovered.is_none());
-    assert_eq!(report.metadata.latest_height, 250);
-    assert_eq!(report.metadata.epoch_id, 2);
-    assert_eq!(report.metadata.boundary_height, 200);
-    assert_eq!(
-        report.metadata.epoch_seed,
-        derive_epoch_seed(2, 200, &[0xAA; 32])
-    );
-    assert!(!report.metadata.grace_active());
-    assert_eq!(report.metadata.explorer_nodes_fetched, 1);
-    assert_eq!(report.metadata.skimmed_nodes_fetched, 1);
-    assert_eq!(report.metadata.active_high_score_nodes, 1);
-    assert_eq!(report.metadata.valid_announcements_found, 0);
-    assert_eq!(report.metadata.valid_blind_relays, 0);
-
-    let err = discover_unsigned_topology_with(&config, &http)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("no usable relays"));
 }

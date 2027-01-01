@@ -113,7 +113,7 @@ async fn main() {
         Command::MergeTopology(args) => cmd_merge_topology(args),
         Command::VerifyTopology(args) => cmd_verify_topology(args),
         Command::DiscoverTopology(args) => cmd_discover_topology(args).await,
-        Command::AnnounceLine(args) => cmd_announce_line(args),
+        Command::AnnounceLine(args) => cmd_announce_line(args).await,
     };
 
     if let Err(err) = result {
@@ -352,10 +352,10 @@ mod tests {
         let announce = Cli::try_parse_from([
             "nym-blind",
             "announce-line",
-            "--relay-id",
-            "1111111111111111111111111111111111111111111111111111111111111111",
             "--nym-address",
             "id.enc@gw",
+            "--from-epoch",
+            "274",
         ]);
         assert!(announce.is_ok());
     }

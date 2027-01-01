@@ -58,13 +58,13 @@ Blind Relay started on live Nym mixnet (strictly blind):
   Epoch      : 1
   EpochSeed  : 1111111111111111111111111111111111111111111111111111111111111111
   Topology   : --relay <64 hex>=<nym address>
-  Announce   : nym-blind:<64 hex>=<nym address>
+  Announce   : nym-blind announce-line --nym-address <nym address>
 READY
 ```
 
 - `READY` on its own line means that the relay accepts traffic. Scripts can wait for it.
 - `Topology` is ready to paste into `nym-blind sign-topology`.
-- `Announce` is the line for the description of a Nym node, used by the experimental [discovery](../nym-blind-sdk/sdk.md#discovery).
+- `Announce` is the command that prints the announcement for the description of a Nym node, used by the experimental [discovery](../nym-blind-sdk/sdk.md#discovery). The relay then needs the identity key of that node as its `--relay-id`, in hex.
 
 Stop it with Ctrl-C or SIGTERM. It prints a line of statistics on exit.
 
