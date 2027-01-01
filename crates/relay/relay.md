@@ -32,13 +32,16 @@ Peer A ──▶ Nym ──▶ relay ──▶ Nym ──▶ Peer B
 | Random channel tokens | The `PeerId` of either side |
 | Blinded ids, different in every epoch | The Nym address of any peer |
 | Frames of fixed size and the time they arrive | The content or kind of session frames |
-| Requested lifetimes and proofs of work | Which two tokens belong to the same session |
+| Requested lifetimes and proofs of work | Who sends the frames that arrive for a channel |
+| Which registrations, channels and calls come from the same peer | To whom a call belongs, if the caller is not registered here |
 
 Channels, slots and capsules live only in RAM. A restart forgets them all.
 
 Limits of this protection:
 
 - A relay that already knows a `PeerId` can compute its blinded id, and so learn when that peer is listening or being called.
+- Nym puts a random **sender tag** in every message that carries SURBs, so that the SURBs of different senders are kept apart. A peer uses the same tag towards a relay until it restarts. `blind_relay` does not record it, but a changed relay could, and so recognise the registration, the channels and the calls of one peer. Frames of a session carry no SURBs and no tag.
+- A relay that gets the registration of a peer and also a call from it can therefore tell who calls whom, if it knows both `PeerId`s. Peers avoid this where they can, see [Dialing](../transport/transport.md#dialing).
 - Session traffic uses different relays for each direction. If one operator runs both, they can compare timing. Use relays from different operators.
 
 ## Quick start

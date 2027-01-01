@@ -12,7 +12,7 @@
 //!
 //! [`NymSdkBackendConfig::surbs_per_frame`] (default: `1`) scales each logical
 //! `reply_surbs` batch requested by the transport layer into the corresponding
-//! physical [`nym_sdk::mixnet::IncludedSurbs::Amount`] minted by `nym-sdk`, plus
+//! physical reply SURBs minted by `nym-sdk`, plus
 //! a one-time per-relay initial reserve and
 //! [`NymSdkBackendConfig::extra_surb_headroom`] so relays stay above their
 //! reserved SURB floor and can use `nym-client-core`'s automatic
@@ -20,9 +20,10 @@
 //!
 //! # Type-Level Blindness Over Live Nym
 //!
-//! - [`MixnetClient::send_anonymous`] ALWAYS uses [`nym_sdk::mixnet::IncludedSurbs::Amount`]
-//!   and NEVER calls `IncludedSurbs::ExposeSelfAddress`, so the Nym mixnet cryptographically
-//!   strips the sender's Nym address before delivery to any blind relay.
+//! - [`MixnetClient::send_anonymous`] NEVER puts the sender's Nym address in a message. A message
+//!   with reply SURBs carries a random [`nym_sdk::mixnet::AnonymousSenderTag`], which stays the
+//!   same for one client and one relay. A message without reply SURBs carries no tag, so the
+//!   relay cannot tell which client sent it.
 //! - [`BlindRelayEndpoint::recv_blind`] wraps each received opaque 16-byte
 //!   [`nym_sdk::mixnet::AnonymousSenderTag`] inside non-`Clone`, single-use [`ReplySurb`]
 //!   handles and NEVER exposes any client [`nym_sdk::mixnet::Recipient`].
@@ -40,8 +41,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use core_crypto::RelayId;
 use nym_sdk::mixnet::{
-    AnonymousSenderTag, EmptyReplyStorage, Ephemeral, IncludedSurbs, MixnetClient as NymClient,
+    AnonymousSenderTag, EmptyReplyStorage, Ephemeral, InputMessage, MixnetClient as NymClient,
     MixnetClientBuilder, MixnetClientSender, MixnetClientStorage, MixnetMessageSender, Recipient,
+    TransmissionLane,
 };
 use nym_sdk::DebugConfig;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
@@ -403,6 +405,21 @@ impl fmt::Debug for NymMixnetClient {
     }
 }
 
+/// Neither form carries our Nym address.
+///
+/// An anonymous message carries a random sender tag, also with 0 SURBs. The tag is the same in
+/// all messages of this client to this relay, so the relay can tell that they belong together.
+/// It is needed only to answer with the SURBs. Without SURBs, a regular message is sent, which
+/// is nothing but the payload.
+fn outbound_message(relay: Recipient, data: Vec<u8>, surbs: u32) -> InputMessage {
+    let lane = TransmissionLane::General;
+    if surbs == 0 {
+        InputMessage::new_regular(relay, data, lane, None)
+    } else {
+        InputMessage::new_anonymous(relay, data, surbs, lane, None)
+    }
+}
+
 #[async_trait]
 impl MixnetClient for NymMixnetClient {
     fn gateway_id(&self) -> GatewayId {
@@ -456,9 +473,8 @@ impl MixnetClient for NymMixnetClient {
                 .saturating_add(reserve)
         };
 
-        // Strictly anonymous: NEVER use `IncludedSurbs::ExposeSelfAddress`.
         self.sender
-            .send_message(target, framed, IncludedSurbs::Amount(physical_surbs))
+            .send(outbound_message(target, framed, physical_surbs))
             .await
             .map_err(|e| MixnetError::Backend(format!("nym send_message failed: {e}")))?;
 
@@ -687,6 +703,20 @@ mod tests {
         );
         assert!("nym-fast".parse::<NymMixnetMode>().is_err());
         assert!("".parse::<NymMixnetMode>().is_err());
+    }
+
+    #[test]
+    fn only_a_message_that_needs_an_answer_carries_a_sender_tag() {
+        let relay = Recipient::try_from_bytes([0u8; 96]);
+        let relay = relay.unwrap_or_else(|_| panic!("address"));
+        assert!(matches!(
+            outbound_message(relay, vec![1], 0),
+            InputMessage::Regular { .. }
+        ));
+        assert!(matches!(
+            outbound_message(relay, vec![1], 5),
+            InputMessage::Anonymous { reply_surbs: 5, .. }
+        ));
     }
 
     #[test]

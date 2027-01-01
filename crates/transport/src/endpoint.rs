@@ -59,6 +59,8 @@ struct DemuxTables {
     intro_inbound_tx: Option<mpsc::Sender<(BlindedPeerId, u64, FixedWireFrame)>>,
     /// Cached adaptive PoW difficulty observed per relay.
     relay_difficulty_hints: HashMap<RelayId, u8>,
+    /// Every relay where this endpoint ever registered as a listener.
+    registered_at: HashSet<RelayId>,
 }
 
 impl DemuxTables {
@@ -73,6 +75,7 @@ impl DemuxTables {
             pending_dials: HashMap::new(),
             intro_inbound_tx: None,
             relay_difficulty_hints: HashMap::new(),
+            registered_at: HashSet::new(),
         }
     }
 }
@@ -163,6 +166,17 @@ impl EndpointCore {
                 })
             })
             .collect()
+    }
+
+    /// Sort the rendezvous relays of a peer we want to call.
+    fn meeting_places(&self, rendezvous: Vec<RelayDescriptor>) -> MeetingPlaces {
+        let (shared, separate) = match self.demux.lock() {
+            Ok(d) => rendezvous
+                .into_iter()
+                .partition(|relay| d.registered_at.contains(&relay.relay_id)),
+            Err(_) => (rendezvous, Vec::new()),
+        };
+        MeetingPlaces { separate, shared }
     }
 
     fn update_pow_hint(&self, relay_id: RelayId, bits: u8) {
@@ -1107,6 +1121,8 @@ impl BlindEndpoint {
         // 4. Deterministically locate remote_peer's k=3 HRW rendezvous nodes (ZERO DHT lookups!).
         let (blinded_target, rendezvous_nodes) =
             topology.rendezvous_nodes(&remote_peer, self.core.config.rendezvous_k)?;
+        let places = self.core.meeting_places(rendezvous_nodes);
+        let call_order = places.call_order();
 
         let deliver_msg = RelayMessage::DeliverIntro {
             blinded_target,
@@ -1122,7 +1138,7 @@ impl BlindEndpoint {
         let mut node_cursor = 0usize;
 
         while Instant::now() < deadline {
-            let target_relay = &rendezvous_nodes[node_cursor % rendezvous_nodes.len()];
+            let target_relay = call_order[node_cursor % call_order.len()];
             node_cursor = node_cursor.wrapping_add(1);
 
             let (ack_tx, ack_rx) = oneshot::channel();
@@ -1167,9 +1183,10 @@ impl BlindEndpoint {
                                 retry_sleep.as_mut().reset(Instant::now() + extended);
                             } else if info.reject_reason == Some(RelayRejectReason::PeerOffline) {
                                 offline_nodes.insert(target_relay.relay_id);
-                                if offline_nodes.len() >= rendezvous_nodes.len() {
-                                    peer_offline = true;
-                                }
+                                peer_offline = places
+                                    .preferred()
+                                    .iter()
+                                    .all(|relay| offline_nodes.contains(&relay.relay_id));
                                 break;
                             }
                         }
@@ -1205,7 +1222,8 @@ impl BlindEndpoint {
 
         debug!(
             target = %remote_peer,
-            rendezvous_count = rendezvous_nodes.len(),
+            separate = places.separate.len(),
+            shared = places.shared.len(),
             "live intro unreachable; depositing encrypted WakeCapsule across HRW slots"
         );
 
@@ -1222,14 +1240,19 @@ impl BlindEndpoint {
         )?;
 
         let mut deposited = 0usize;
-        for relay in &rendezvous_nodes {
-            if self
-                .core
-                .deposit_wake_capsule_at(&topology, relay, &capsule)
-                .await
-                .is_ok()
-            {
-                deposited += 1;
+        for relays in [&places.separate, &places.shared] {
+            for relay in relays {
+                if self
+                    .core
+                    .deposit_wake_capsule_at(&topology, relay, &capsule)
+                    .await
+                    .is_ok()
+                {
+                    deposited += 1;
+                }
+            }
+            if deposited > 0 {
+                break;
             }
         }
         if deposited == 0 {
@@ -1717,6 +1740,39 @@ struct CachedIntroAccept {
     return_targets: Vec<(MixnetAddress, RendezvousToken)>,
 }
 
+/// The relays where a peer can be called.
+///
+/// Nym puts the same random sender tag in every message to a relay that carries reply SURBs.
+/// A call needs an answer, and so does our own registration. A relay that receives both can
+/// tell that they come from the same peer, so it learns who calls whom.
+struct MeetingPlaces {
+    /// Relays that never saw a registration of ours.
+    separate: Vec<RelayDescriptor>,
+    /// Relays that did. They are used only when the others do not help.
+    shared: Vec<RelayDescriptor>,
+}
+
+impl MeetingPlaces {
+    /// The relays that decide whether the peer is offline.
+    fn preferred(&self) -> &[RelayDescriptor] {
+        if self.separate.is_empty() {
+            &self.shared
+        } else {
+            &self.separate
+        }
+    }
+
+    /// A single separate relay is asked twice, because one message may be slow or lost.
+    fn call_order(&self) -> Vec<&RelayDescriptor> {
+        let again = self.separate.iter().filter(|_| self.separate.len() == 1);
+        self.separate
+            .iter()
+            .chain(again)
+            .chain(&self.shared)
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 struct ListenEpoch {
     topology: EpochTopology,
@@ -1745,6 +1801,10 @@ async fn register_at_relays(
     core: &Arc<EndpointCore>,
     listen_epochs: Vec<ListenEpoch>,
 ) -> tokio::task::JoinSet<Result<(), TransportError>> {
+    if let Ok(mut d) = core.demux.lock() {
+        let relays = listen_epochs.iter().flat_map(|epoch| &epoch.rendezvous);
+        d.registered_at.extend(relays.map(|relay| relay.relay_id));
+    }
     let pool_size = core.gateway_pool.pool_size().await.max(1);
     let mut registering = tokio::task::JoinSet::new();
     let mut slot_idx = 0usize;

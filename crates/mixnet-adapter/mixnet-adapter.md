@@ -29,6 +29,8 @@ The traits make the rule part of the type system:
 
 A relay built on `BlindRelayEndpoint` has no method that reveals or accepts a client address. The adapter also never asks Nym to include the sender's own address in a message.
 
+A message with SURBs carries a random **sender tag** from Nym. It does not reveal the address, but it is the same in all messages of one client to one relay, so whoever runs the relay can tell that they belong together. Nym adds the tag even to an anonymous message with 0 SURBs. The adapter therefore sends a message without SURBs as a regular Nym message, which contains only the payload.
+
 ## Traits
 
 ```rust,ignore

@@ -200,10 +200,17 @@ Use one listener per endpoint at a time. A new call to `listen` takes over incom
 
 1. Open receive paths.
 2. Compute the peer's rendezvous relays.
-3. Send the introduction to one of them, then to the next, until the peer answers.
+3. Send the introduction to one of them, then to the next, until the peer answers. Relays where the caller is not registered itself come first.
 4. Check that the answer comes from the expected `PeerId` and that the two directions do not overlap.
 
-The result is a `BlindStream`, `PeerOffline` if every rendezvous relay says the peer is not there, or `Timeout` after `dial_timeout` (120 s).
+The result is a `BlindStream`, `PeerOffline` if the peer is not there, or `Timeout` after `dial_timeout` (120 s).
+
+The order in step 3 protects the caller. A call needs an answer, so it carries the same Nym sender tag as the caller's own registration. A relay that gets both can tell [who calls whom](../relay/relay.md#what-a-relay-knows). Therefore:
+
+- **Separate relays** never saw a registration of the caller since it started. If all of them say that the peer is not there, the result is `PeerOffline`, and no other relay is asked.
+- **Shared relays** are asked only when the separate ones bring no connection, or when there are none. Two peers can have the same three rendezvous relays: with 5 relays this happens to 1 pair in 10, with 10 relays to fewer than 1 in 100.
+
+A relay that is separate today can become one of the caller's own in a later epoch. If the caller has not restarted in between, that relay can then tell who made the earlier call.
 
 On the real network, dialing takes several seconds or more, because each step crosses the mixnet.
 
@@ -211,7 +218,7 @@ On the real network, dialing takes several seconds or more, because each step cr
 
 With `enable_wake_capsule_fallback` (on by default), dialing an offline peer leaves a sealed message for it:
 
-1. The caller deposits a `WakeCapsule` on all rendezvous relays and keeps its receive paths open.
+1. The caller deposits a `WakeCapsule` on all [separate](#dialing) rendezvous relays, or on the shared ones if that fails, and keeps its receive paths open.
 2. When the peer starts listening, it polls its rendezvous relays: first after about 2 seconds, then every `wake_poll_interval` (30 s).
 3. It opens the capsule and connects **back** to the caller.
 4. The caller's `dial` returns the stream as if the peer had been online.
@@ -356,7 +363,7 @@ Change before the relays stop accepting the old epoch. After that, a session tha
 ## Known limits
 
 - A connection uses 4 different relays. With exactly 4 in the topology, no new connection can be opened while one of them is down. Open ones go on. With 5 or more, a spare relay takes its place.
-- A restarted relay has also forgotten the listeners registered on it. They register again within 4 minutes. Until then, callers can get `PeerOffline` if this happened to all rendezvous relays of a peer.
+- A restarted relay has also forgotten the listeners registered on it. They register again within 4 minutes. Until then, callers can get `PeerOffline` if this happened to all the relays that they [ask](#dialing). A wake capsule still reaches the peer.
 - A session belongs to one pair of peers and does not survive a restart of either process.
 - There is no rekeying during a session.
 
@@ -430,7 +437,7 @@ The timeouts are tuned for the real mixnet. On the loopback mixnet, shorten them
 
 | `TransportError` | Meaning |
 | --- | --- |
-| `PeerOffline` | No rendezvous relay has a live slot for the peer |
+| `PeerOffline` | The rendezvous relays that were asked have no live slot for the peer |
 | `Timeout` | No answer in time; the text names the step |
 | `RelayRejected` | A relay refused, with its reason |
 | `InsufficientDisjointRelays` | Too few relays for separate directions |
@@ -452,4 +459,4 @@ cargo test -p transport                    # offline
 cargo test -p transport -- --ignored       # needs the real Nym network
 ```
 
-`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/channel_loss.rs` restarts relays under a running session and checks that it recovers or reports an error. `tests/keepalive.rs` does the same for a peer that crashes while the session is idle. `tests/epoch_change.rs` moves relays and peers to the next epoch under a running session. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.
+`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/channel_loss.rs` restarts relays under a running session and checks that it recovers or reports an error. `tests/keepalive.rs` does the same for a peer that crashes while the session is idle. `tests/separate_relays.rs` checks which relays learn of a call. `tests/epoch_change.rs` moves relays and peers to the next epoch under a running session. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.

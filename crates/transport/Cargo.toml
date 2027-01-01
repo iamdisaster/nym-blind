@@ -19,6 +19,7 @@ tracing.workspace = true
 wire.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 blake3.workspace = true
 relay.workspace = true
 

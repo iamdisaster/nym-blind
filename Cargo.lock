@@ -8204,6 +8204,7 @@ dependencies = [
 name = "transport"
 version = "1.0.0"
 dependencies = [
+ "async-trait",
  "blake3",
  "bytes",
  "core-crypto",

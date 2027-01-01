@@ -81,12 +81,14 @@ The same holds for Anna with the roles reversed.
 
 - **Equal size.** Every session frame has 1544 bytes, whether it carries data, an acknowledgement or nothing.
 - **Separate directions.** With at least 4 relays, no relay carries both directions of a connection.
-- **A new id in each epoch.** Without the `PeerId`, two blinded ids of the same peer cannot be linked.
+- **No sender on the frames.** A relay can tell for whom a frame is, if that peer is also registered there, but not who sent it.
+- **A new id in each epoch.** Without the `PeerId`, two blinded ids of the same peer cannot be linked, except by a [changed relay](crates/relay/relay.md#what-a-relay-knows) that got both while the peer stayed connected.
 
 What remains visible:
 
 - A relay sees when frames pass and how many.
 - A relay that knows a `PeerId` can compute its blinded id and see when that peer listens or is called.
+- A relay that is a rendezvous relay of both peers can see that one calls the other. Peers call through other relays where possible. See [Dialing](crates/transport/transport.md#dialing).
 - Relays of the same operator can compare notes.
 - With the default settings, a peer sends only when it has something to send. The `ConstantRate` [traffic profile](crates/transport/transport.md#traffic-profiles) hides that from the relays. Towards the gateway, Nym itself adds cover traffic in [`nym-default`](nym-development_vs_nym_default.md) mode.
 
@@ -108,7 +110,7 @@ An epoch ends when you distribute a new topology. With discovery, it ends after 
 
 ## When the peer is offline
 
-If nobody is registered under the blinded id, John can leave an encrypted **wake capsule** on the three rendezvous relays and wait. When Anna comes online, she asks her relays for capsules, opens John's, and connects back to him.
+If nobody is registered under the blinded id, John can leave an encrypted **wake capsule** on her rendezvous relays and wait. When Anna comes online, she asks her relays for capsules, opens John's, and connects back to him.
 
 Capsules live only in the RAM of the relays and expire after minutes (10 by default, 30 at most). They carry only the information needed to connect, never application data. This is not a mailbox.
 
