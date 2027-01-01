@@ -84,6 +84,24 @@ Anna sends back what she receives. `Echo BLAKE3 VERIFIED` means that it arrived 
 
 **4. Stop the relays** with the `kill` command that the script printed.
 
+### Keeping the same relays
+
+The relays of the quick start keep their keys only in memory. After a restart they are different relays, and everybody needs a new topology file. To hand out the file **only once**, give the script a folder for the keys:
+
+```bash
+STORAGE_DIR=~/my-relays NYM_MODE=nym-development ./scripts/setup_unsigned_topology.sh
+```
+
+1. The first start creates the keys and writes `~/my-relays/topology.json`. Give this file to everybody who takes part.
+2. To start the relays again, for example after a reboot, run the **same command**. They come back with the same names and addresses, and the script says that the file is still valid. Nobody has to do anything.
+
+Good to know:
+
+- **Keep the folder secret**, and outside of the repository. Whoever has the keys can pretend to be your relays. Only `topology.json` is meant for others.
+- Make a backup. If a relay loses its keys, it becomes a new one. The script then warns you that everybody needs the new file.
+- The relays must be running while people talk to each other.
+- All four relays are still yours, and the file is not signed. For real use, see [Signed topology](crates/nym-blind-cli/cli.md#signed-topology).
+
 What next:
 
 - [Tunnel a TCP service](crates/nym-blind-cli/cli.md#tunneling-tcp)

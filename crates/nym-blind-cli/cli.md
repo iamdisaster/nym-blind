@@ -80,10 +80,11 @@ It needs `jq` and the release build. On success, the relays keep running, and th
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `OUT` | `unsigned_topology.json` | Output file |
-| `LOG_DIR` | `logs` | Logs |
-| `EPOCH_ID` | 1 | Epoch |
-| `EPOCH_SEED` | Random | Seed |
+| `STORAGE_DIR` | None | Folder for the keys of the relays. With it, they are [the same after a restart](../../README.md#keeping-the-same-relays). Needs `flock` |
+| `OUT` | `unsigned_topology.json`, or `topology.json` in `STORAGE_DIR` | Output file |
+| `LOG_DIR` | `logs`, here or in `STORAGE_DIR` | Logs |
+| `EPOCH_ID` | 1, or as in the kept file | Epoch |
+| `EPOCH_SEED` | Random, or as in the kept file | Seed |
 | `NYM_MODE` | `nym-default` | Nym mode of the relays |
 | `READY_TIMEOUT` | 120 | Seconds to wait for the relays |
 
