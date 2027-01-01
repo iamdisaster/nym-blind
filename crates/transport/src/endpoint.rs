@@ -805,17 +805,26 @@ impl EndpointCore {
         specs: &[RelayPathSpec],
     ) -> Result<Vec<RemoteTxPath>, TransportError> {
         let mut out = Vec::with_capacity(specs.len());
+        let mut unknown = None;
         for spec in specs {
-            let addr = topology
-                .address_of(&spec.relay_id)
-                .ok_or(TransportError::UnknownRelay(spec.relay_id))?
-                .clone();
-            out.push(RemoteTxPath {
-                spec: *spec,
-                relay_addr: addr,
-            });
+            match topology.address_of(&spec.relay_id) {
+                Some(addr) => out.push(RemoteTxPath {
+                    spec: *spec,
+                    relay_addr: addr.clone(),
+                }),
+                None => unknown = Some(spec.relay_id),
+            }
         }
-        Ok(out)
+        // The lists of two peers can differ by a relay that one of them has not seen yet.
+        // One path that both know is enough; the peer replaces the silent one later.
+        match unknown {
+            Some(relay) if out.is_empty() => Err(TransportError::UnknownRelay(relay)),
+            Some(relay) => {
+                warn!(%relay, "the peer also uses a relay that is not in our topology");
+                Ok(out)
+            }
+            None => Ok(out),
+        }
     }
 
     async fn close_rx_paths(&self, rx_paths: &[OpenedRxPath]) {

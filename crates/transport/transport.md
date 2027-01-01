@@ -421,7 +421,7 @@ The timeouts are tuned for the real mixnet. On the loopback mixnet, shorten them
 | `RelayRejected` | A relay refused, with its reason |
 | `InsufficientDisjointRelays` | Too few relays for separate directions |
 | `PathsNotDisjoint` | The peer offered relays we already receive through |
-| `UnknownRelay` | A relay that is not in the topology |
+| `UnknownRelay` | The peer named only relays that are not in the topology |
 | `InvalidTopology`, `InvalidTopologyOwned` | Bad topology |
 | `InvalidManifest` | Bad manifest or signatures |
 | `DatagramTooLarge` | More than 1448 bytes |
