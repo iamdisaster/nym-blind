@@ -133,6 +133,7 @@ The [architecture overview](../../nym-blind.md) explains how they work together.
 | `traffic_profile(profile)` | `ElasticBulk` | See [Tuning](#tuning) |
 | `recovery_profile(profile)` | `Standard` | See [Tuning](#tuning) |
 | `enable_wake_capsule(bool)` | `true` | See [Calling offline peers](#calling-offline-peers) |
+| `keepalive(interval)` | 5 minutes | How long an idle connection waits before it checks that the peer is still there. `None` turns it off. See [Long-running applications](#long-running-applications) |
 | `nym_mode(mode)` | `NymDefault` | See [Nym modes](../../nym-development_vs_nym_default.md) |
 | `gateways(n)` | 1 | Nym clients used in parallel. Each needs about 1.1 Mbit/s upload in `nym-default` |
 | `preferred_gateway(id)` | Automatic | Nym gateway for **all** clients of this node |
@@ -220,7 +221,7 @@ fn main() -> Result<(), SdkError> {
 
 - `flush` and `shutdown` wait for the **peer's acknowledgement**, which takes a full round trip. Avoid `flush` after every small write.
 - `remote_peer_id()` tells you who is on the other side. It is already authenticated. A listener accepts everybody, so check it if you serve only some peers.
-- A lost connection returns `BrokenPipe` after the peer has owed an answer for 3 minutes. An idle connection does not notice that the peer crashed. If you need to know sooner, use `tokio::time::timeout` around reads.
+- A lost connection returns `BrokenPipe` after the peer has owed an answer for 3 minutes. An idle connection notices a crashed peer after about 8 minutes; see [`keepalive`](#long-running-applications). If you need to know sooner, use `tokio::time::timeout` around reads.
 
 `stream.handle()` gives a `BlindStreamHandle` that can be cloned, with `stats()`, `active_relay_snapshot()`, `trigger_rotation()` and `set_traffic_profile()`. Take it before you hand the stream to a multiplexer.
 
@@ -305,7 +306,11 @@ With `enable_wake_capsule(true)`, the default, `dial` leaves an encrypted messag
 
 Connections and listeners stay open as long as both programs run. The SDK renews them on the relays by itself.
 
-If a relay is restarted and keeps its address, the connection repairs itself. If all its relays go down at once, reads and writes return an error after about 3 minutes, and you have to dial again. An **idle** connection does not notice that the peer crashed, so a program that only waits for data should also put a timeout on its reads:
+If a relay is restarted and keeps its address, the connection repairs itself. If all its relays go down at once, reads and writes return an error after about 3 minutes, and you have to dial again.
+
+If the peer crashes while the connection is **idle**, the keepalive finds out: after about 5 minutes of silence it asks the peer for a sign of life, and after 3 more minutes without an answer the connection ends with the same error. Change the 5 minutes with `keepalive(Some(duration))`. With `keepalive(None)`, a crash stays unnoticed until you write something. This does not make an idle connection silent: both sides still exchange a few small frames per minute.
+
+To react sooner, put your own timeout on reads:
 
 ```rust,no_run
 use std::time::Duration;

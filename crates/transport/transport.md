@@ -311,10 +311,23 @@ A peer notices a lost channel when it waits for data, or at the latest when it n
 
 The offer for a new path travels to the peer over the other direction. If both directions are down at once, for example because all relays were restarted, the session cannot be repaired. It then **ends with an error** instead of waiting forever:
 
-- The wait starts when the peer owes an answer: data is not acknowledged, a path offer is not answered, or no receive path works.
+- The wait starts when the peer owes an answer: data is not acknowledged, a path offer or a [keepalive](#keepalive) is not answered, or no receive path works.
 - Any frame from the peer starts it again, even a bare acknowledgement. A slow peer, or one that does not read, is not cut off.
 - After `peer_silence_timeout` (180 s) without any frame, reads, writes and `flush` return `BrokenPipe`. Data that had already arrived can still be read.
 - An idle session has no such wait and stays open.
+
+### Keepalive
+
+An idle session would not notice that the other program crashed. So a peer that has heard nothing for `keepalive_interval` (5 minutes, give or take 20 %) asks for a sign of life. If nothing arrives within `peer_silence_timeout`, the session ends with an error, which makes about 8 minutes in total.
+
+- The question is a `PathOffer` for a path that is already in use. Peers always answer it with `PathReady`, including versions without keepalive.
+- While waiting, it is repeated every `max_rto` (45 s), in case a packet was lost.
+- Any frame from the peer postpones it, so a busy session never sends one. With `ConstantRate`, dummy frames have the same effect.
+- Usually one question serves both sides, because the peer that receives it has also heard something.
+
+In practice a live peer is seldom asked. An idle session is not silent: both sides keep reporting their SURB supply to each other, a few frames per minute, and these count as signs of life. The question is for a peer whose reports have stopped.
+
+`None` turns the question off. The SURB reports continue, but they expect no answer, so a crashed peer is noticed only when there is data to send.
 
 ## Grace epoch
 
@@ -328,7 +341,6 @@ The two epoch ids must differ. Running sessions keep the topology they started w
 
 ## Known limits
 
-- An idle session does not notice that the other program crashed. It finds out 3 minutes after it next sends something. If only the peer ever speaks first, use a heartbeat or a timeout in your application.
 - A restarted relay has also forgotten the listeners registered on it. They register again within 4 minutes. Until then, callers can get `PeerOffline` if this happened to all rendezvous relays of a peer.
 - A session belongs to one pair of peers and does not survive a restart of either process.
 - Sessions do not move to a new epoch. Reconnect with the new topology.
@@ -376,6 +388,7 @@ The two epoch ids must differ. Running sessions keep the topology they started w
 | `dead_tx_rto_threshold` | 2 | Timeout rounds before a relay counts as dead |
 | `dead_relay_cooldown` | 120 s | How long a dead relay is avoided |
 | `peer_silence_timeout` | 180 s | How long a peer that owes an answer may stay silent. Keep it well above `max_rto` |
+| `keepalive_interval` | 300 s | Silence after which an idle session asks the peer for a sign of life. `None` turns it off |
 | `enable_wake_capsule_fallback` | `true` | Leave a capsule for offline peers |
 | `wake_capsule_ttl_secs` | 600 | Requested lifetime of a capsule |
 | `wake_wait_timeout` | 180 s | How long `dial` waits for the peer to wake |
@@ -425,4 +438,4 @@ cargo test -p transport                    # offline
 cargo test -p transport -- --ignored       # needs the real Nym network
 ```
 
-`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/channel_loss.rs` restarts relays under a running session and checks that it recovers or reports an error. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.
+`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/channel_loss.rs` restarts relays under a running session and checks that it recovers or reports an error. `tests/keepalive.rs` does the same for a peer that crashes while the session is idle. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.

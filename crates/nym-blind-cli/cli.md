@@ -236,6 +236,7 @@ curl http://127.0.0.1:9090/
 - All TCP connections share one tunnel.
 - If a relay is restarted and keeps its address (`--identity persistent`), the tunnel repairs itself.
 - If the tunnel is lost, for example because all relays went down at once, `forward` notices within a few minutes of the next request and connects again by itself. Requests made meanwhile fail.
+- If a client crashes, `expose` frees its place after about 8 minutes. With `--keepalive 0` on `expose`, the place of a client that crashed while idle stays taken until `expose` is restarted.
 - Ctrl-C ends `expose` and `forward` within about 20 seconds, even when the other side does not answer.
 - **Anyone who knows the `PeerId` and has the topology can connect.** `expose` has no access list. The service itself must ask for a login if it needs one.
 - Do not bind `forward` to `0.0.0.0` unless the whole network should have access.
@@ -256,6 +257,7 @@ For `listen`, `dial`, `expose` and `forward`:
 | `--profile elastic-bulk\|constant-rate` | `elastic-bulk` | Send when needed, or at a constant rate |
 | `--interval-ms <n>` | 250 | Interval of `constant-rate`; at least 25 |
 | `--recovery standard\|interactive\|constant-rate-cover-fec` | `standard` | See [Recovery profiles](../transport/transport.md#recovery-profiles) |
+| `--keepalive <seconds>` | 300 | Silence after which an idle connection asks the peer for a sign of life. If no answer comes within 3 minutes, it ends. `0` turns this off |
 | `--gateways <n>` | 1 | Nym clients in parallel. Each needs about 1.1 Mbit/s upload in `nym-default`. See [Nym modes](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection) |
 | `--gateway <id>` | Automatic | One Nym gateway for all of them |
 | `--surbs-per-frame <n>` | 1 | Leave at 1 |
