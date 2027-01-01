@@ -20,8 +20,8 @@ use tokio::sync::{RwLock, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::commands::{
-    apply_cli_topologies, format_short_relays, load_cli_grace_topology, load_cli_topology,
-    CliRecoveryProfile, ProfileKind,
+    apply_cli_topologies, format_short_relays, keepalive_from_secs, load_cli_grace_topology,
+    load_cli_topology, CliRecoveryProfile, ProfileKind, DEFAULT_KEEPALIVE_SECS,
 };
 use crate::keyfile::{load_identity, parse_peer_id_hex};
 
@@ -76,6 +76,10 @@ pub struct ExposeArgs {
     /// Maximum concurrent client `BlindStream` sessions served simultaneously (anti-DoS).
     #[arg(long, default_value_t = DEFAULT_MAX_SESSIONS)]
     pub max_sessions: usize,
+    /// Seconds of silence after which an idle connection asks the peer for a sign of life.
+    /// Without an answer it ends. `0` turns this off.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_KEEPALIVE_SECS)]
+    pub keepalive: u64,
     /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
     /// 1.1 Mbit/s all the time.
     #[arg(long, default_value_t = 1)]
@@ -139,6 +143,10 @@ pub struct ForwardArgs {
     /// Maximum concurrent multiplexed TCP streams over the shared `BlindStream` (anti-DoS).
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_STREAMS)]
     pub max_streams: usize,
+    /// Seconds of silence after which an idle connection asks the peer for a sign of life.
+    /// Without an answer it ends. `0` turns this off.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_KEEPALIVE_SECS)]
+    pub keepalive: u64,
     /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
     /// 1.1 Mbit/s all the time.
     #[arg(long, default_value_t = 1)]
@@ -214,6 +222,7 @@ pub async fn cmd_expose(args: ExposeArgs, nym_mode: NymMixnetMode) -> Result<(),
     .nym_mode(nym_mode)
     .traffic_profile(args.profile.to_wire_profile(args.interval_ms))
     .recovery_profile(recovery_profile)
+    .keepalive(keepalive_from_secs(args.keepalive))
     .gateways(args.gateways)
     .surbs_per_frame(args.surbs_per_frame)
     .preferred_gateway(args.gateway)
@@ -392,6 +401,7 @@ pub async fn cmd_forward(args: ForwardArgs, nym_mode: NymMixnetMode) -> Result<(
         .traffic_profile(args.profile.to_wire_profile(args.interval_ms))
         .recovery_profile(recovery_profile)
         .enable_wake_capsule(args.enable_wake)
+        .keepalive(keepalive_from_secs(args.keepalive))
         .gateways(args.gateways)
         .surbs_per_frame(args.surbs_per_frame)
         .preferred_gateway(args.gateway)

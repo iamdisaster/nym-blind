@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use core_crypto::{BlindedPeerId, IdentityKeypair, PeerId};
 use mixnet_adapter::{
@@ -53,6 +54,7 @@ pub struct BlindNodeBuilder {
     min_threshold: Option<usize>,
     traffic_profile: Option<TrafficProfile>,
     enable_wake_capsule: Option<bool>,
+    keepalive: Option<Option<Duration>>,
     nym_mode: NymMixnetMode,
     gateways: Option<usize>,
     surbs_per_frame: u16,
@@ -80,6 +82,7 @@ impl BlindNodeBuilder {
             min_threshold: None,
             traffic_profile: None,
             enable_wake_capsule: None,
+            keepalive: None,
             nym_mode: NymMixnetMode::NymDefault,
             gateways: None,
             surbs_per_frame: NymSdkBackendConfig::default().surbs_per_frame,
@@ -173,6 +176,15 @@ impl BlindNodeBuilder {
         self
     }
 
+    /// Set how long a connection may hear nothing before it asks the peer for a sign of life
+    /// (default 5 minutes). If no answer comes, the connection ends with an error.
+    ///
+    /// `None` turns this off: an idle connection then does not notice when the peer crashes.
+    pub fn keepalive(mut self, interval: Option<Duration>) -> Self {
+        self.keepalive = Some(interval);
+        self
+    }
+
     /// Select the live Nym mixnet runtime profile (`NymDefault` vs `NymDevelopment`).
     pub fn nym_mode(mut self, mode: NymMixnetMode) -> Self {
         self.nym_mode = mode;
@@ -201,7 +213,7 @@ impl BlindNodeBuilder {
     /// Provide a full [`TransportConfig`] for advanced low-level tuning.
     ///
     /// Explicit builder calls such as [`Self::traffic_profile`], [`Self::enable_wake_capsule`],
-    /// [`Self::recovery_profile`], and [`Self::gateways`] override the corresponding fields on `config`.
+    /// [`Self::keepalive`], [`Self::recovery_profile`], and [`Self::gateways`] override the corresponding fields on `config`.
     pub fn transport_config(mut self, config: TransportConfig) -> Self {
         self.transport_config = Some(config);
         self
@@ -249,6 +261,9 @@ impl BlindNodeBuilder {
         }
         if let Some(wake) = self.enable_wake_capsule {
             cfg.enable_wake_capsule_fallback = wake;
+        }
+        if let Some(interval) = self.keepalive {
+            cfg.keepalive_interval = interval;
         }
         if let Some(gw_count) = self.gateways {
             cfg.gateway_pool = GatewayPoolConfig {

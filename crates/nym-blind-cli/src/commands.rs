@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 use nym_blind_sdk::{
@@ -13,6 +14,14 @@ use rand::rngs::OsRng;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
 use crate::keyfile::{load_identity, parse_peer_id_hex};
+
+/// Default of `--keepalive`.
+pub const DEFAULT_KEEPALIVE_SECS: u64 = 300;
+
+/// Translate `--keepalive`, where `0` means off.
+pub fn keepalive_from_secs(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
 
 /// Selectable traffic shaping profile for `listen` and `dial`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -118,6 +127,10 @@ pub struct ListenArgs {
     /// Exit cleanly after serving this many streams (`0` = serve until Ctrl-C).
     #[arg(long, default_value_t = 0)]
     pub max_connections: usize,
+    /// Seconds of silence after which an idle connection asks the peer for a sign of life.
+    /// Without an answer it ends. `0` turns this off.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_KEEPALIVE_SECS)]
+    pub keepalive: u64,
     /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
     /// 1.1 Mbit/s all the time.
     #[arg(long, default_value_t = 1)]
@@ -187,6 +200,10 @@ pub struct DialArgs {
     /// Automatically deposit encrypted `WakeCapsule` across `k = 3` HRW nodes if peer is offline.
     #[arg(long)]
     pub enable_wake: bool,
+    /// Seconds of silence after which an idle connection asks the peer for a sign of life.
+    /// Without an answer it ends. `0` turns this off.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_KEEPALIVE_SECS)]
+    pub keepalive: u64,
     /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
     /// 1.1 Mbit/s all the time.
     #[arg(long, default_value_t = 1)]
@@ -254,6 +271,7 @@ pub async fn cmd_listen(args: ListenArgs, nym_mode: NymMixnetMode) -> Result<(),
     .nym_mode(nym_mode)
     .traffic_profile(args.profile.to_wire_profile(args.interval_ms))
     .recovery_profile(recovery_profile)
+    .keepalive(keepalive_from_secs(args.keepalive))
     .gateways(args.gateways)
     .surbs_per_frame(args.surbs_per_frame)
     .preferred_gateway(args.gateway)
@@ -509,6 +527,7 @@ pub async fn cmd_dial(args: DialArgs, nym_mode: NymMixnetMode) -> Result<(), Str
     .traffic_profile(args.profile.to_wire_profile(args.interval_ms))
     .recovery_profile(recovery_profile)
     .enable_wake_capsule(args.enable_wake)
+    .keepalive(keepalive_from_secs(args.keepalive))
     .gateways(args.gateways)
     .surbs_per_frame(args.surbs_per_frame)
     .preferred_gateway(args.gateway)
@@ -779,4 +798,18 @@ pub(crate) fn format_short_relays(ids: &[RelayId]) -> String {
         .collect();
     parts.sort();
     format!("[{}]", parts.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_default_matches_the_sdk_and_zero_turns_it_off() {
+        assert_eq!(
+            keepalive_from_secs(DEFAULT_KEEPALIVE_SECS),
+            nym_blind_sdk::TransportConfig::default().keepalive_interval
+        );
+        assert_eq!(keepalive_from_secs(0), None);
+    }
 }

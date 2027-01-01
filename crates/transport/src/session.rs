@@ -10,6 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use core_crypto::{NoiseSession, PeerId, RelayId, RendezvousToken};
 use mixnet_adapter::{GatewayPool, MixnetAddress, MixnetError};
+use rand::{rngs::OsRng, Rng};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
@@ -39,6 +40,15 @@ const MAX_RECENT_UNTRACKED_SENDS: usize = 128;
 pub(crate) fn reconcile_surb_credit(reported_remaining: u16, unseen_in_flight: usize) -> u16 {
     let in_flight = u16::try_from(unseen_in_flight).unwrap_or(u16::MAX);
     reported_remaining.saturating_sub(in_flight)
+}
+
+/// Vary the keepalive interval by up to 20 %, so that idle sessions have no fixed rhythm.
+/// Zero means off.
+fn keepalive_with_jitter(interval: Duration) -> Option<Duration> {
+    (!interval.is_zero()).then(|| {
+        let varied = interval.as_secs_f64() * OsRng.gen_range(0.8..1.2);
+        Duration::try_from_secs_f64(varied).unwrap_or(interval)
+    })
 }
 
 /// Callback invoked when a session closes or retires old Rx tokens to deregister them from demux.
@@ -758,6 +768,13 @@ pub(crate) fn spawn_session(params: SessionSpawnParams) -> BlindStream {
         time_wait_deadline: None,
         awaiting_peer_since: None,
         failure: None,
+        last_peer_frame_at: now,
+        keepalive_after: params
+            .config
+            .keepalive_interval
+            .and_then(keepalive_with_jitter),
+        keepalive_asked_at: None,
+        keepalives_sent: 0,
         last_outbound_ack_at: now,
         last_cover_fec_end_seq: 0,
         stats: SessionStats::default(),
@@ -834,6 +851,12 @@ struct SessionEngine {
     awaiting_peer_since: Option<Instant>,
     /// Set when the session gives up; reported to the application as the stream error.
     failure: Option<String>,
+    last_peer_frame_at: Instant,
+    /// Silence after which the next keepalive is due; `None` when keepalives are off.
+    keepalive_after: Option<Duration>,
+    /// When the current, still unanswered keepalive was last sent.
+    keepalive_asked_at: Option<Instant>,
+    keepalives_sent: usize,
     last_outbound_ack_at: Instant,
     last_cover_fec_end_seq: u64,
     stats: SessionStats,
@@ -948,6 +971,49 @@ impl SessionEngine {
         self.cleanup_channels().await;
     }
 
+    /// Ask a peer we have not heard from for a sign of life.
+    ///
+    /// The question is a `PathOffer` for a receive path the peer already uses. Peers always
+    /// confirm an offer, so this needs no message of its own. Any frame counts as the answer.
+    async fn drive_keepalive(&mut self, now: Instant) {
+        let Some(keepalive_after) = self.keepalive_after else {
+            return;
+        };
+        if self.dropped.load(Ordering::Acquire) {
+            return;
+        }
+        let due = match self.keepalive_asked_at {
+            // The question or its answer may have been lost: repeat it, over other paths.
+            Some(asked_at) => now.saturating_duration_since(asked_at) >= self.config.max_rto,
+            None => now.saturating_duration_since(self.last_peer_frame_at) >= keepalive_after,
+        };
+        if !due {
+            return;
+        }
+        let usable: Vec<RelayPathSpec> = self
+            .rx_paths
+            .iter()
+            .filter(|p| p.lifecycle == RxPathLifecycle::Active && !p.lost)
+            .map(|p| p.spec)
+            .collect();
+        if usable.is_empty() {
+            return;
+        }
+        let path = usable[self.keepalives_sent % usable.len()];
+        self.keepalives_sent = self.keepalives_sent.wrapping_add(1);
+        self.keepalive_asked_at = Some(now);
+        self.keepalive_after = self
+            .config
+            .keepalive_interval
+            .and_then(keepalive_with_jitter);
+        trace!(
+            path_id = path.path_id,
+            "asking a quiet peer for a sign of life"
+        );
+        self.enqueue_or_send_control(ControlFrame::PathOffer { path })
+            .await;
+    }
+
     /// Fail the session when the peer owes an answer and stays silent for
     /// `peer_silence_timeout`. Any frame from the peer, even a bare ACK, restarts the wait.
     fn check_peer_silence(&mut self, now: Instant) {
@@ -965,7 +1031,12 @@ impl SessionEngine {
                 && !p.lost
                 && p.consecutive_replenish_failures < self.config.dead_rx_replenish_threshold
         });
-        if !(has_unsent || offer_pending || unreachable) && self.send_window.is_fully_acked() {
+        let owes_answer = has_unsent
+            || offer_pending
+            || unreachable
+            || self.keepalive_asked_at.is_some()
+            || !self.send_window.is_fully_acked();
+        if !owes_answer {
             self.awaiting_peer_since = None;
             return;
         }
@@ -1131,6 +1202,8 @@ impl SessionEngine {
                 let was_awaiting_first_encrypted = self.responder_m2_resend.take().is_some();
                 self.stats.frames_received += 1;
                 self.awaiting_peer_since = None;
+                self.last_peer_frame_at = now;
+                self.keepalive_asked_at = None;
 
                 match session_frame {
                     SessionFrame::Data(df) => self.handle_data_frame(df, now).await,
@@ -2024,6 +2097,7 @@ impl SessionEngine {
         self.drive_hop_scotch_maintenance(now).await;
 
         // 5. A session that cannot reach its peer must not stay silent forever.
+        self.drive_keepalive(now).await;
         self.check_peer_silence(now);
         if self.failure.is_some() {
             return;

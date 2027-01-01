@@ -131,6 +131,7 @@ mod tests {
             .traffic_profile(TrafficProfile::ConstantRate { interval_ms: 200 })
             .recovery_profile(RecoveryProfile::ConstantRateCoverFec)
             .enable_wake_capsule(false)
+            .keepalive(None)
             .nym_mode(NymMixnetMode::NymDefault)
             .validate_offline();
         assert!(validated.is_ok());
@@ -138,6 +139,7 @@ mod tests {
             assert!(grace.is_none());
             assert_eq!(topo.len(), 4);
             assert!(!cfg.enable_wake_capsule_fallback);
+            assert_eq!(cfg.keepalive_interval, None);
             assert_eq!(
                 cfg.default_profile,
                 TrafficProfile::ConstantRate { interval_ms: 200 }

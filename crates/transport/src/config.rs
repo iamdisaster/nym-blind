@@ -191,6 +191,9 @@ pub struct TransportConfig {
     /// How long a session waits for any frame from a peer that owes it an answer before it
     /// fails with an error. Idle sessions never time out. Keep this well above `max_rto`.
     pub peer_silence_timeout: Duration,
+    /// How long a session may hear nothing before it asks the peer for a sign of life, give or
+    /// take 20 %. Without an answer it fails after `peer_silence_timeout`. `None` never asks.
+    pub keepalive_interval: Option<Duration>,
 
     // --- Phase 4: Dual-Mode WakeCapsule Handoff ---
     /// When `true`, `dial()` automatically deposits an encrypted `WakeCapsule` across
@@ -264,6 +267,7 @@ impl Default for TransportConfig {
             // Four full `max_rto` rounds, about three times the slowest answer measured on
             // live Nym (62 s, on a saturated line).
             peer_silence_timeout: Duration::from_secs(180),
+            keepalive_interval: Some(Duration::from_secs(300)),
 
             // Dual-mode WakeCapsule defaults for live Nym:
             enable_wake_capsule_fallback: true,
