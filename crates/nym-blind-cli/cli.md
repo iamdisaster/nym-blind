@@ -234,11 +234,11 @@ curl http://127.0.0.1:9090/
 
 - The local port of `forward` opens only after the tunnel is up. Wait for the line `FORWARDING`. If the first attempt fails, the program ends.
 - All TCP connections share one tunnel.
-- If the tunnel **closes**, `forward` connects again by itself, after 2 to 30 seconds. Connections made meanwhile are refused.
+- If a relay is restarted and keeps its address (`--identity persistent`), the tunnel repairs itself.
+- If the tunnel is lost, for example because all relays went down at once, `forward` notices within a few minutes of the next request and connects again by itself. Requests made meanwhile fail.
+- Ctrl-C ends `expose` and `forward` within about 20 seconds, even when the other side does not answer.
 - **Anyone who knows the `PeerId` and has the topology can connect.** `expose` has no access list. The service itself must ask for a login if it needs one.
 - Do not bind `forward` to `0.0.0.0` unless the whole network should have access.
-
-> **A tunnel can go silent without being closed**, for example when its relays are restarted. `forward` does not notice this. Restart it. If it does not exit after Ctrl-C, end it with `kill -9`; on a silent tunnel it can wait forever. See [Known limits](../transport/transport.md#known-limits).
 
 ## Connection options
 
@@ -334,6 +334,6 @@ The command does not check the address. Discovery ignores lines with an invalid 
 | `insufficient valid signatures` | The manifest lacks signatures |
 | `manifest declares untrusted authority` | Add the missing `--trust-authority`, or do not use the file |
 | ``unknown field `version` `` | A signed file was given to `--unsigned-topology`. Use `--topology` |
-| A tunnel stops responding | Restart `forward`; see [Tunneling TCP](#tunneling-tcp) |
+| A tunnel stops responding | It repairs itself or connects again within a few minutes. To avoid the wait, restart `forward` |
 | Everything is slow, or the log says `Trying to increase delay multipler higher than allowed` | The line has too little upload. Leave `--gateways` at 1, and run relays elsewhere. See [Nym modes](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection) |
-| `forward` does not exit, or `Address already in use` | A `forward` with a silent tunnel is still running. End it with `kill -9` |
+| `Address already in use` | Another program, or another `forward`, uses the `--bind` port |

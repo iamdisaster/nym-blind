@@ -31,7 +31,7 @@ What you can do with it:
 Version 1.0.0. Before you rely on it, you should know:
 
 - There is no public set of relays. You run your own, or agree on one with others.
-- A connection can go silent without an error, for example when its relays are restarted. See [Known limits](crates/transport/transport.md#known-limits).
+- A connection survives the restart of some of its relays. If all of them go down at once, it ends with an error after about 3 minutes and has to be opened again; `forward` does that by itself. See [When the peer cannot be reached](crates/transport/transport.md#when-the-peer-cannot-be-reached).
 - Finding relays automatically (`discover-topology`) is experimental and does not work on the live network yet.
 - Everything crosses a mixnet, so expect to wait: a small request through a tunnel took about 2 seconds in our tests, and much longer on a line with too little upload. See [Requirements](#requirements).
 

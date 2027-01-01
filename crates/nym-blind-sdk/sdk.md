@@ -220,7 +220,7 @@ fn main() -> Result<(), SdkError> {
 
 - `flush` and `shutdown` wait for the **peer's acknowledgement**, which takes a full round trip. Avoid `flush` after every small write.
 - `remote_peer_id()` tells you who is on the other side. It is already authenticated. A listener accepts everybody, so check it if you serve only some peers.
-- A connection that has gone silent does not return an error. Use `tokio::time::timeout` around reads.
+- A lost connection returns `BrokenPipe` after the peer has owed an answer for 3 minutes. An idle connection does not notice that the peer crashed. If you need to know sooner, use `tokio::time::timeout` around reads.
 
 `stream.handle()` gives a `BlindStreamHandle` that can be cloned, with `stats()`, `active_relay_snapshot()`, `trigger_rotation()` and `set_traffic_profile()`. Take it before you hand the stream to a multiplexer.
 
@@ -289,7 +289,7 @@ async fn main() -> std::io::Result<()> {
 
 Good to know:
 
-- `go_away` closes the session **at once**, including streams still open. Finish them first.
+- `go_away` closes the session **at once**, including streams still open. Finish them first. It waits up to 10 seconds for the peer to confirm.
 - When the session ends, open streams read as finished, not as failed. If you must know that the data is complete, put a length or an end marker in your protocol.
 - `dial_mux` gives a client that only opens streams. If the server should open some too, use `MuxSession::spawn` with `MuxRole::Client` and keep the acceptor.
 - A stream that is not read, and that receives many small pieces, can hold up the others. Keep reading all of them.
@@ -305,7 +305,7 @@ With `enable_wake_capsule(true)`, the default, `dial` leaves an encrypted messag
 
 Connections and listeners stay open as long as both programs run. The SDK renews them on the relays by itself.
 
-A connection can still go silent, for example when its relays are restarted, and **no error is reported** in that case. Put a timeout on your reads and dial again when it expires:
+If a relay is restarted and keeps its address, the connection repairs itself. If all its relays go down at once, reads and writes return an error after about 3 minutes, and you have to dial again. An **idle** connection does not notice that the peer crashed, so a program that only waits for data should also put a timeout on its reads:
 
 ```rust,no_run
 use std::time::Duration;
@@ -320,8 +320,9 @@ async fn read_or_reconnect(
     buffer: &mut [u8],
 ) -> Result<usize, SdkError> {
     match tokio::time::timeout(Duration::from_secs(120), stream.read(buffer)).await {
-        Ok(read) => Ok(read?),
-        Err(_) => {
+        Ok(Ok(read)) => Ok(read),
+        // The connection is lost, or the peer has been quiet for too long.
+        Ok(Err(_)) | Err(_) => {
             *stream = node.dial(peer).await?;
             Ok(0)
         }

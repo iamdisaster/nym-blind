@@ -299,10 +299,22 @@ close the old channel
 | `hop_scotch_frame_threshold` | After a number of frames (off by default) |
 | `trigger_rotation()` | On request |
 | Failover | The relay seems dead: 2 unanswered SURB deliveries, or the peer reports 2 rounds of timeouts on that path |
+| Lost channel | The relay answers a SURB delivery with "0 left": it no longer knows the channel, usually because it was restarted |
 
-One path is replaced at a time. The new relay must not be in use in either direction, so a spare relay is required. If both peers pick the same spare, the one with the larger `PeerId` gives way.
+Scheduled rotation replaces one path at a time. The new relay must not be in use in either direction, so a spare relay is required. If both peers pick the same spare, the one with the larger `PeerId` gives way.
 
-If every path in one direction is dead, there is no path left to carry the repair messages, and the session cannot recover by itself.
+A lost channel needs no spare: it can be opened again on the same relay. This works only if the relay comes back under the same address (`--identity persistent`); with a new address it counts as dead. A failed attempt is repeated every `control_retry_interval`.
+
+A peer notices a lost channel when it waits for data, or at the latest when it next refreshes its SURBs, within 3 minutes.
+
+### When the peer cannot be reached
+
+The offer for a new path travels to the peer over the other direction. If both directions are down at once, for example because all relays were restarted, the session cannot be repaired. It then **ends with an error** instead of waiting forever:
+
+- The wait starts when the peer owes an answer: data is not acknowledged, a path offer is not answered, or no receive path works.
+- Any frame from the peer starts it again, even a bare acknowledgement. A slow peer, or one that does not read, is not cut off.
+- After `peer_silence_timeout` (180 s) without any frame, reads, writes and `flush` return `BrokenPipe`. Data that had already arrived can still be read.
+- An idle session has no such wait and stays open.
 
 ## Grace epoch
 
@@ -316,12 +328,8 @@ The two epoch ids must differ. Running sessions keep the topology they started w
 
 ## Known limits
 
-### A session can go silent without an error
-
-If a peer loses all its receive paths at once, for example because its relays were restarted, nothing can reach it any more, not even the messages that would repair the session. The stream does not report an error; reads simply wait. Put your own timeout on reads, and reconnect when it expires.
-
-### Other limits
-
+- An idle session does not notice that the other program crashed. It finds out 3 minutes after it next sends something. If only the peer ever speaks first, use a heartbeat or a timeout in your application.
+- A restarted relay has also forgotten the listeners registered on it. They register again within 4 minutes. Until then, callers can get `PeerOffline` if this happened to all rendezvous relays of a peer.
 - A session belongs to one pair of peers and does not survive a restart of either process.
 - Sessions do not move to a new epoch. Reconnect with the new topology.
 - There is no rekeying during a session.
@@ -367,6 +375,7 @@ If a peer loses all its receive paths at once, for example because its relays we
 | `dead_rx_replenish_threshold` | 2 | Unanswered refills before a relay counts as dead |
 | `dead_tx_rto_threshold` | 2 | Timeout rounds before a relay counts as dead |
 | `dead_relay_cooldown` | 120 s | How long a dead relay is avoided |
+| `peer_silence_timeout` | 180 s | How long a peer that owes an answer may stay silent. Keep it well above `max_rto` |
 | `enable_wake_capsule_fallback` | `true` | Leave a capsule for offline peers |
 | `wake_capsule_ttl_secs` | 600 | Requested lifetime of a capsule |
 | `wake_wait_timeout` | 180 s | How long `dial` waits for the peer to wake |
@@ -407,6 +416,8 @@ The timeouts are tuned for the real mixnet. On the loopback mixnet, shorten them
 | `Protocol` | The peer broke a protocol rule |
 | `Crypto`, `Wire`, `Mixnet` | Errors from the crates below |
 
+An open `BlindStream` reports errors as `std::io::Error`. `BrokenPipe` means that the session is over: the peer could not be reached any more, or the endpoint was shut down. Dial again.
+
 ## Tests
 
 ```bash
@@ -414,4 +425,4 @@ cargo test -p transport                    # offline
 cargo test -p transport -- --ignored       # needs the real Nym network
 ```
 
-`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.
+`tests/dual_epoch_cutover.rs` runs complete sessions on the loopback mixnet. `tests/lease_renewal.rs` checks there, with short lifetimes, that sessions and idle listeners outlive the lifetime of their channels. `tests/channel_loss.rs` restarts relays under a running session and checks that it recovers or reports an error. `tests/transport_integration.rs` and `tests/phase4_integration.rs` run on the real network and are ignored by default.
