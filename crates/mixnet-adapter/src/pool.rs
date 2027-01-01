@@ -27,6 +27,9 @@ pub enum GatewaySelectionStrategy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatewayPoolConfig {
     /// Number of independent/ephemeral mixnet clients maintained concurrently.
+    ///
+    /// Defaults to 1: with stock Nym settings every client sends cover traffic all the
+    /// time (about 1.1 Mbit/s), and a saturated uplink delays every packet by seconds.
     pub pool_size: usize,
     /// Outbound gateway selection strategy.
     pub strategy: GatewaySelectionStrategy,
@@ -35,7 +38,7 @@ pub struct GatewayPoolConfig {
 impl Default for GatewayPoolConfig {
     fn default() -> Self {
         Self {
-            pool_size: 2,
+            pool_size: 1,
             strategy: GatewaySelectionStrategy::RoundRobin,
         }
     }

@@ -179,7 +179,8 @@ impl BlindNodeBuilder {
         self
     }
 
-    /// Configure the number of concurrent ephemeral Nym gateway clients in `GatewayPool` (minimum `1`).
+    /// Configure the number of concurrent ephemeral Nym gateway clients in `GatewayPool`
+    /// (minimum and default `1`).
     pub fn gateways(mut self, gateways: usize) -> Self {
         self.gateways = Some(gateways.max(1));
         self

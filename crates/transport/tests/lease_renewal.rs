@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_crypto::{EpochSeed, IdentityKeypair, RelayId};
-use mixnet_adapter::{LoopbackMixnet, MixnetBackend};
+use mixnet_adapter::{GatewayPoolConfig, LoopbackMixnet, MixnetBackend};
 use rand::rngs::OsRng;
 use relay::{BlindRelay, BlindRelayHandle, RelayConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,6 +18,11 @@ const POW_BUCKET_SECS: u64 = 1;
 
 fn config() -> TransportConfig {
     TransportConfig {
+        // Two clients, so that the offline tests also cover a pool larger than the default.
+        gateway_pool: GatewayPoolConfig {
+            pool_size: 2,
+            ..GatewayPoolConfig::default()
+        },
         channel_ttl_secs: LEASE_SECS,
         surb_refresh_interval: Duration::from_millis(900),
         control_retry_interval: Duration::from_millis(80),

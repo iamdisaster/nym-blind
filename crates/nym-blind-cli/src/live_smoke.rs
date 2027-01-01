@@ -18,7 +18,7 @@ pub struct LiveSmokeArgs {
     #[arg(long, default_value_t = 32 * 1024)]
     pub bytes: usize,
     /// Number of independent ephemeral Nym gateways per peer.
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 1)]
     pub gateways: usize,
     /// Physical Nym Sphinx SURBs minted per logical frame.
     #[arg(long, default_value_t = 1)]

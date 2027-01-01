@@ -2,7 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use mixnet_adapter::{GatewayPoolConfig, GatewaySelectionStrategy};
+use mixnet_adapter::GatewayPoolConfig;
 use wire::TrafficProfile;
 
 /// Default number of deterministic HRW epoch rendezvous nodes (`k = 3`).
@@ -210,10 +210,7 @@ impl Default for TransportConfig {
         Self {
             rendezvous_k: DEFAULT_RENDEZVOUS_K,
             paths_per_direction: 2,
-            gateway_pool: GatewayPoolConfig {
-                pool_size: 2,
-                strategy: GatewaySelectionStrategy::RoundRobin,
-            },
+            gateway_pool: GatewayPoolConfig::default(),
             default_profile: TrafficProfile::default_elastic_bulk(),
             // Every logical SURB credit is backed 1-to-1 by 1 physical Nym RegularPacket SURB
             // because a 1579 B ForwardCell fits in one packet. Keeping `initial_surbs_per_path = 24`

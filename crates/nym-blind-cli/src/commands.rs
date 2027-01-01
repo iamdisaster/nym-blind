@@ -118,8 +118,9 @@ pub struct ListenArgs {
     /// Exit cleanly after serving this many streams (`0` = serve until Ctrl-C).
     #[arg(long, default_value_t = 0)]
     pub max_connections: usize,
-    /// Number of independent ephemeral Nym gateway clients in `GatewayPool`.
-    #[arg(long, default_value_t = 2)]
+    /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
+    /// 1.1 Mbit/s all the time.
+    #[arg(long, default_value_t = 1)]
     pub gateways: usize,
     /// Physical Nym Sphinx SURBs minted per logical frame.
     #[arg(long, default_value_t = 1)]
@@ -186,8 +187,9 @@ pub struct DialArgs {
     /// Automatically deposit encrypted `WakeCapsule` across `k = 3` HRW nodes if peer is offline.
     #[arg(long)]
     pub enable_wake: bool,
-    /// Number of independent ephemeral Nym gateway clients in `GatewayPool`.
-    #[arg(long, default_value_t = 2)]
+    /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
+    /// 1.1 Mbit/s all the time.
+    #[arg(long, default_value_t = 1)]
     pub gateways: usize,
     /// Physical Nym Sphinx SURBs minted per logical frame.
     #[arg(long, default_value_t = 1)]

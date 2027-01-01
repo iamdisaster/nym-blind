@@ -76,8 +76,9 @@ pub struct ExposeArgs {
     /// Maximum concurrent client `BlindStream` sessions served simultaneously (anti-DoS).
     #[arg(long, default_value_t = DEFAULT_MAX_SESSIONS)]
     pub max_sessions: usize,
-    /// Number of independent ephemeral Nym gateway clients in `GatewayPool`.
-    #[arg(long, default_value_t = 2)]
+    /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
+    /// 1.1 Mbit/s all the time.
+    #[arg(long, default_value_t = 1)]
     pub gateways: usize,
     /// Physical Nym Sphinx SURBs minted per logical frame.
     #[arg(long, default_value_t = 1)]
@@ -138,8 +139,9 @@ pub struct ForwardArgs {
     /// Maximum concurrent multiplexed TCP streams over the shared `BlindStream` (anti-DoS).
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_STREAMS)]
     pub max_streams: usize,
-    /// Number of independent ephemeral Nym gateway clients in `GatewayPool`.
-    #[arg(long, default_value_t = 2)]
+    /// Number of parallel Nym gateway clients. In `nym-default`, each one sends about
+    /// 1.1 Mbit/s all the time.
+    #[arg(long, default_value_t = 1)]
     pub gateways: usize,
     /// Physical Nym Sphinx SURBs minted per logical frame.
     #[arg(long, default_value_t = 1)]
