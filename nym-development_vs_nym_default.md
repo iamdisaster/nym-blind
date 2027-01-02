@@ -13,7 +13,6 @@ Every program in this project connects to Nym in one of two modes. Both use the 
 | Additional cover traffic | Every 200 ms on average | Every 2 s on average |
 | Lowest performance of the Nym nodes used | 50 | 90 |
 | Extra wait for acknowledgements | 1.5 s | 2.5 s |
-| `forget_me` | Off | On |
 | Warning at start | No | Yes |
 
 `nym-default` uses the settings of `nym-sdk` 4.0 unchanged. A test in [`mixnet-adapter`](crates/mixnet-adapter/mixnet-adapter.md#tests) compares them with those of the library.

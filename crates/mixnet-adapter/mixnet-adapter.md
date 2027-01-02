@@ -98,7 +98,7 @@ The new client has the same keys, the same gateway and the same reply SURBs as t
 
 | Who | Comes back as |
 | --- | --- |
-| Peer | The same client. After 180 seconds without success it also tries as a new client, possibly at another gateway |
+| Peer | The same client. After 180 seconds without success it also tries as a new client, possibly at another gateway. It does so at once if the gateway accepted the last connection but delivered nothing, and nothing has arrived for 170 seconds |
 | Relay | Always the same client, because its address is in the topology. It tries until it works |
 
 A connection can also die without an error, for example when a phone changes network. After 20 seconds in which nothing arrived, a client sends a small message to itself through the mixnet, and again every 20 seconds. If nothing has arrived after 90 seconds, the connection counts as lost. The limit is that long because these messages take longer on a slow line.

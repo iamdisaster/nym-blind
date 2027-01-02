@@ -133,7 +133,10 @@ impl FromStr for NymMixnetMode {
 ///   `is_relay == true` so the stock reserve does not stall replies.
 /// - [`NymMixnetMode::NymDevelopment`]: applies local development/testing tuning
 ///   (`disable_main_poisson_packet_distribution = true`, 2s loop cover traffic, `>= 90`
-///   node/gateway performance filter, `ack_wait_addition = 2.5s`, `forget_me = true`).
+///   node/gateway performance filter, `ack_wait_addition = 2.5s`).
+///
+/// `forget_me` stays off in both: it makes the gateway delete the registration at every
+/// disconnect, also right before the same client connects again.
 pub(crate) fn build_nym_debug_config(mode: NymMixnetMode, is_relay: bool) -> DebugConfig {
     let mut debug_cfg = DebugConfig::default();
 
@@ -143,7 +146,6 @@ pub(crate) fn build_nym_debug_config(mode: NymMixnetMode, is_relay: bool) -> Deb
         debug_cfg.traffic.disable_main_poisson_packet_distribution = true;
         debug_cfg.cover_traffic.loop_cover_traffic_average_delay = Duration::from_secs(2);
         debug_cfg.acknowledgements.ack_wait_addition = Duration::from_millis(2_500);
-        debug_cfg.forget_me = true.into();
     }
 
     if is_relay {
@@ -605,6 +607,15 @@ mod tests {
             relay_cfg.reply_surbs.maximum_reply_surb_storage_threshold,
             RELAY_MAX_SURB_THRESHOLD
         );
+    }
+
+    #[test]
+    fn no_client_asks_its_gateway_to_forget_it() {
+        for mode in [NymMixnetMode::NymDefault, NymMixnetMode::NymDevelopment] {
+            for is_relay in [false, true] {
+                assert!(!build_nym_debug_config(mode, is_relay).forget_me.any());
+            }
+        }
     }
 
     #[test]

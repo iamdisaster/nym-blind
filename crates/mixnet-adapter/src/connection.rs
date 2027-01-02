@@ -39,6 +39,12 @@ const LONGEST_RETRY_PAUSE: Duration = Duration::from_secs(10);
 /// after this much silence, so nothing is left to keep, and another gateway may work.
 const KEEP_PEER_IDENTITY: Duration = Duration::from_secs(180);
 
+/// A gateway can take a connection and still never deliver anything. When a new connection
+/// brought nothing at all, and nothing arrived for this long, a peer stops going back to it.
+///
+/// Two silent connections in a row take a little less than [`KEEP_PEER_IDENTITY`].
+const DEAF_AFTER: Duration = Duration::from_secs(170);
+
 /// How often to look whether anything arrived.
 const LISTEN_TICK: Duration = Duration::from_secs(5);
 /// Each time that so many silent ticks have passed, a client sends a message to itself.
@@ -259,6 +265,55 @@ impl Connector {
     }
 }
 
+/// What is needed to connect again. Tests replace it, because it needs the live network.
+#[async_trait]
+trait Dial: Sync {
+    type Identity: Clone + Send + Sync;
+    type Client: Send;
+
+    async fn new_identity(&self) -> Result<Self::Identity, MixnetError>;
+    async fn connect_as(&self, identity: &Self::Identity) -> Result<Self::Client, MixnetError>;
+}
+
+#[async_trait]
+impl Dial for Connector {
+    type Identity = Identity;
+    type Client = NymClient;
+
+    async fn new_identity(&self) -> Result<Identity, MixnetError> {
+        Connector::new_identity(self).await
+    }
+
+    async fn connect_as(&self, identity: &Identity) -> Result<NymClient, MixnetError> {
+        Connector::connect_as(self, identity).await
+    }
+}
+
+/// Connect again after a loss. `keep` is how long to come back only as `known`; without it, the
+/// identity never changes. `deaf` means that `known` connects, but receives nothing.
+async fn come_back<D: Dial>(
+    dial: &D,
+    known: &D::Identity,
+    keep: Option<Duration>,
+    deaf: bool,
+) -> (D::Client, D::Identity) {
+    let deaf = deaf && keep.is_some();
+    retry(keep, |fresh| async move {
+        if !deaf {
+            // Also after a long time: if only the network was gone, this works at once.
+            match dial.connect_as(known).await {
+                Ok(client) => return Ok((client, known.clone())),
+                Err(err) if !fresh => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let identity = dial.new_identity().await?;
+        let client = dial.connect_as(&identity).await?;
+        Ok((client, identity))
+    })
+    .await
+}
+
 /// The way to send through a connection. Empty while it is lost.
 #[derive(Clone)]
 pub(crate) struct Outlet(Arc<Mutex<Option<MixnetClientSender>>>);
@@ -284,6 +339,30 @@ enum Ended {
     Lost,
 }
 
+/// When something last arrived, over all connections of one client.
+struct Heard {
+    last: Instant,
+    on_this_connection: bool,
+}
+
+impl Heard {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            on_this_connection: false,
+        }
+    }
+
+    fn something(&mut self) {
+        self.last = Instant::now();
+        self.on_this_connection = true;
+    }
+
+    fn nothing_for_too_long(&self) -> bool {
+        !self.on_this_connection && self.last.elapsed() >= DEAF_AFTER
+    }
+}
+
 impl Connection {
     pub(crate) fn outlet(&self) -> Outlet {
         Outlet(Arc::new(Mutex::new(Some(self.client.split_sender()))))
@@ -299,8 +378,17 @@ impl Connection {
         mut convert: impl FnMut(ReconstructedMessage) -> Option<T>,
         reconnected: impl Fn(),
     ) {
+        let mut heard = Heard::new();
         loop {
-            let ended = receive(&mut self.client, &inbox, &mut closed, &mut convert).await;
+            heard.on_this_connection = false;
+            let ended = receive(
+                &mut self.client,
+                &inbox,
+                &mut closed,
+                &mut convert,
+                &mut heard,
+            )
+            .await;
             outlet.set(None);
             let disconnect = self.client.disconnect();
             if matches!(ended, Ended::Closed) {
@@ -313,24 +401,18 @@ impl Connection {
             let lost_at = Instant::now();
             let connector = &self.connector;
             let keep = (!connector.is_relay).then_some(KEEP_PEER_IDENTITY);
-            let back = retry(keep, |fresh| {
-                let known = self.identity.clone();
-                async move {
-                    // Also after a long time: if only the network was gone, this works at once.
-                    match connector.connect_as(&known).await {
-                        Ok(client) => return Ok((client, known)),
-                        Err(err) if !fresh => return Err(err),
-                        Err(_) => {}
-                    }
-                    let identity = connector.new_identity().await?;
-                    let client = connector.connect_as(&identity).await?;
-                    Ok((client, identity))
-                }
-            });
-            (self.client, self.identity) = tokio::select! {
+            let deaf = heard.nothing_for_too_long();
+            if deaf && connector.is_relay {
+                warn!("the gateway connects but delivers nothing; if this stays, the relay needs another gateway");
+            } else if deaf {
+                warn!("the gateway connects but delivers nothing, trying another one");
+            }
+            let back = come_back(connector, &self.identity, keep, deaf);
+            let (client, identity) = tokio::select! {
                 _ = &mut closed => return,
                 back = back => back,
             };
+            (self.client, self.identity) = (client, identity);
             reconnected();
             outlet.set(Some(self.client.split_sender()));
             info!(
@@ -392,6 +474,7 @@ async fn receive<T>(
     inbox: &mpsc::Sender<T>,
     closed: &mut oneshot::Receiver<()>,
     convert: &mut impl FnMut(ReconstructedMessage) -> Option<T>,
+    heard: &mut Heard,
 ) -> Ended {
     let stopped = client.cancellation_token();
     let mut silence = Silence::default();
@@ -420,6 +503,7 @@ async fn receive<T>(
             return Ended::Lost;
         };
         silence.broken();
+        heard.something();
         let messages = messages.into_iter().filter(|m| m.message != CHECK_MESSAGE);
         for message in messages.filter_map(&mut *convert) {
             if inbox.send(message).await.is_err() {
@@ -491,6 +575,68 @@ mod tests {
             async move { done.then_some(()).ok_or_else(failure) }
         })
         .await;
+    }
+
+    /// Every connection works, but it depends on the identity whether anything arrives.
+    struct Gateways {
+        reachable: bool,
+        made: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait]
+    impl Dial for Gateways {
+        type Identity = u32;
+        type Client = u32;
+
+        async fn new_identity(&self) -> Result<u32, MixnetError> {
+            use std::sync::atomic::Ordering::Relaxed;
+            Ok(self.made.fetch_add(1, Relaxed) + 1)
+        }
+
+        async fn connect_as(&self, identity: &u32) -> Result<u32, MixnetError> {
+            self.reachable.then_some(*identity).ok_or_else(failure)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_leaves_a_gateway_that_connects_but_delivers_nothing() {
+        let gateways = Gateways {
+            reachable: true,
+            made: Default::default(),
+        };
+        let keep = Some(KEEP_PEER_IDENTITY);
+        assert_eq!(come_back(&gateways, &0, keep, false).await, (0, 0));
+        assert_eq!(come_back(&gateways, &0, keep, true).await, (1, 1));
+        // A relay would lose its address, so it stays.
+        assert_eq!(come_back(&gateways, &0, None, true).await, (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_connection_that_brought_nothing_makes_a_gateway_deaf() {
+        let silent_connection = LISTEN_TICK * LOST_AFTER_TICKS;
+        let mut heard = Heard::new();
+        heard.something();
+
+        // The line went dead after it had worked: first try the same gateway again.
+        tokio::time::advance(silent_connection - LISTEN_TICK).await;
+        assert!(!heard.nothing_for_too_long());
+
+        // A whole second connection was silent as well.
+        heard.on_this_connection = false;
+        tokio::time::advance(silent_connection).await;
+        assert!(heard.nothing_for_too_long());
+
+        // A computer that slept for an hour finds its old connection dead. That says nothing
+        // about the gateway.
+        heard.something();
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(!heard.nothing_for_too_long());
+
+        // A network that comes and goes does not count while the sessions may still live.
+        heard.something();
+        heard.on_this_connection = false;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(!heard.nothing_for_too_long());
     }
 
     #[test]
