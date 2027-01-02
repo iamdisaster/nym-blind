@@ -2922,6 +2922,7 @@ impl SessionEngine {
 
             let msg = RelayMessage::ReplenishSurbs {
                 token: rx.spec.token,
+                close_secret: rx.close_secret,
                 surb_count: batch,
             };
             let Ok(encoded) = msg.encode() else {

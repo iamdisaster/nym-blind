@@ -249,15 +249,13 @@ The messages are defined in [`wire`](../wire/wire.md#relay-messages). In short:
 
 `ForwardCell` uses one SURB to pass one frame on. If the token is unknown or there is no SURB left, the frame is dropped and the sender is not told.
 
-`ReplenishSurbs` adds SURBs and reports how many there are. For an unknown or expired token it reports 0. It also starts the lifetime of the channel again, with the length granted at opening. A channel in use therefore stays open, and an abandoned one expires.
-
-Relays built before this renewal was added (January 2027) drop every channel after its first lifetime, which is 10 minutes by default. Peers cannot prevent that, so update such relays.
+`ReplenishSurbs` adds SURBs and reports how many there are. It needs the same secret as `CloseChannel`, because the peer that sends into the channel knows the token too. For an unknown or expired token, or a wrong secret, it reports 0. It also starts the lifetime of the channel again, with the length granted at opening. A channel in use therefore stays open, and an abandoned one expires.
 
 `CloseChannel` closes early. It needs the secret whose commitment was given at opening, so nobody else can close the channel.
 
 ### Introductions
 
-`OpenIntro` registers a listener under its blinded id. It needs proof of work and a signature with the blinded key. Repeating it replaces the SURBs and renews the lifetime.
+`OpenIntro` registers a listener under its blinded id. It needs proof of work and a signature with the blinded key that names this relay. Repeating it replaces the SURBs and renews the lifetime.
 
 `DeliverIntro` uses one SURB of the listener to hand over an introduction. It needs no proof of work. The caller learns whether the message was delivered or the listener is offline.
 
@@ -265,7 +263,7 @@ Relays built before this renewal was added (January 2027) drop every channel aft
 
 `DepositWakeCapsule` stores a capsule for an offline peer, against proof of work. A second copy with the same id is not stored again. When a slot or the whole store is full, the oldest capsule makes room.
 
-`PollWakeCapsules` returns up to 8 capsules with at most 7500 bytes together, oldest first, and deletes them. Capsules that do not fit stay for the next poll. It needs a signature with the blinded key, a nonce not seen before, and a timestamp at most 150 seconds away from the clock of the relay (half of `poll_nonce_ttl`). Other polls get no answer.
+`PollWakeCapsules` returns up to 8 capsules with at most 7500 bytes together, oldest first, and deletes them. Capsules that do not fit stay for the next poll. It needs a signature with the blinded key that names this relay, a nonce not seen before, and a timestamp at most 150 seconds away from the clock of the relay (half of `poll_nonce_ttl`). Other polls get no answer.
 
 ### Protection against overload
 

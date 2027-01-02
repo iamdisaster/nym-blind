@@ -20,14 +20,15 @@ use wire::{
     close_channel_commit, deposit_wake_pow_binding, open_channel_pow_binding,
     open_intro_pow_binding, open_intro_signing_bytes, poll_wake_signing_bytes, ControlFrame,
     FixedFrameType, FixedWireFrame, IntroDescriptor, RelayMessage, RelayPathSpec,
-    RelayRejectReason, TrafficProfile, WakeCapsule, MAX_WAKE_CAPSULE_SIZE, MAX_WAKE_POLL_BATCH,
-    MAX_WAKE_POLL_BYTES, WIRE_PROTOCOL_VERSION,
+    RelayRejectReason, RequestId, TrafficProfile, WakeCapsule, MAX_WAKE_CAPSULE_SIZE,
+    MAX_WAKE_POLL_BATCH, MAX_WAKE_POLL_BYTES, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::config::TransportConfig;
 use crate::epochs::Topologies;
 use crate::error::TransportError;
 use crate::recent::Recent;
+use crate::requests::Requests;
 use crate::session::{
     spawn_session, BlindStream, OpenedRxPath, PathOpenRequest, PathOpenResult, PathOpenerFn,
     RemoteTxPath, SessionInbound, SessionSpawnParams, TokenCleanupFn,
@@ -39,6 +40,11 @@ const WAKE_REVERSE_HANDSHAKE_PROLOGUE: &[u8] = b"nym-blind-transport/v1/wake-rev
 const SESSION_INBOUND_CHANNEL_CAP: usize = 512;
 /// How many calls and how many wake capsules a listener remembers, to answer each only once.
 const REMEMBERED_CALLS: usize = 1024;
+/// A listener ignores calls that are older, so that nobody can repeat them later. Twice the
+/// clock error that the proof of work allows, the time of a dial and some delay fit in.
+const MAX_CALL_AGE_SECS: u64 = 600;
+/// The same for a call in a wake capsule, which a relay keeps for up to 30 minutes.
+const MAX_WAKE_CALL_AGE_SECS: u64 = 1800 + MAX_CALL_AGE_SECS;
 
 struct PendingDialHandshake {
     m2_tx: Option<oneshot::Sender<FixedWireFrame>>,
@@ -49,18 +55,10 @@ struct DemuxTables {
     sessions_by_token: HashMap<RendezvousToken, mpsc::Sender<SessionInbound>>,
     /// Pending `OpenChannelAck` waiters indexed by `RendezvousToken`.
     open_channel_waiters: HashMap<RendezvousToken, oneshot::Sender<OpenChannelAckInfo>>,
-    /// Pending `OpenIntroAck` waiters indexed by `BlindedPeerId`.
-    open_intro_waiters: HashMap<BlindedPeerId, Vec<oneshot::Sender<OpenIntroAckInfo>>>,
-    /// Pending `DeliverIntroAck` waiters indexed by `BlindedPeerId`.
-    deliver_intro_waiters: HashMap<BlindedPeerId, Vec<oneshot::Sender<DeliverIntroAckInfo>>>,
-    /// Pending `DepositWakeAck` waiters indexed by `capsule_id`.
-    deposit_wake_waiters: HashMap<[u8; 16], Vec<oneshot::Sender<DepositWakeAckInfo>>>,
-    /// Pending `PollWakeResponse` waiters indexed by `BlindedPeerId`.
-    poll_wake_waiters: HashMap<BlindedPeerId, Vec<oneshot::Sender<Vec<WakeCapsule>>>>,
     /// Pending dial / reverse-wake handshake frames arriving on newly opened Rx tokens.
     pending_dials: HashMap<RendezvousToken, Arc<Mutex<PendingDialHandshake>>>,
-    /// Active listener intro receiver (receives incoming `DeliverIntro` frames).
-    intro_inbound_tx: Option<mpsc::Sender<(BlindedPeerId, u64, FixedWireFrame)>>,
+    /// Active listener intro receiver (receives `IncomingIntro` frames).
+    intro_inbound_tx: Option<mpsc::Sender<(u64, FixedWireFrame)>>,
     /// Cached adaptive PoW difficulty observed per relay.
     relay_difficulty_hints: HashMap<RelayId, u8>,
     /// Every relay where this endpoint ever registered as a listener.
@@ -72,10 +70,6 @@ impl DemuxTables {
         Self {
             sessions_by_token: HashMap::new(),
             open_channel_waiters: HashMap::new(),
-            open_intro_waiters: HashMap::new(),
-            deliver_intro_waiters: HashMap::new(),
-            deposit_wake_waiters: HashMap::new(),
-            poll_wake_waiters: HashMap::new(),
             pending_dials: HashMap::new(),
             intro_inbound_tx: None,
             relay_difficulty_hints: HashMap::new(),
@@ -91,32 +85,13 @@ struct OpenChannelAckInfo {
     reject_reason: Option<RelayRejectReason>,
 }
 
-#[derive(Debug, Clone)]
-struct OpenIntroAckInfo {
-    accepted: bool,
-    current_difficulty_bits: u8,
-    reject_reason: Option<RelayRejectReason>,
-}
-
-#[derive(Debug, Clone)]
-struct DeliverIntroAckInfo {
-    delivered: bool,
-    reject_reason: Option<RelayRejectReason>,
-}
-
-#[derive(Debug, Clone)]
-struct DepositWakeAckInfo {
-    accepted: bool,
-    current_difficulty_bits: u8,
-    reject_reason: Option<RelayRejectReason>,
-}
-
 struct EndpointCore {
     identity: IdentityKeypair,
     topologies: watch::Sender<Arc<Topologies>>,
     config: TransportConfig,
     gateway_pool: Arc<GatewayPool>,
     demux: Mutex<DemuxTables>,
+    requests: Arc<Requests>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -475,6 +450,8 @@ impl EndpointCore {
         let epoch_id = topology.epoch_id();
         let mut difficulty = self.pow_bits_for(&relay.relay_id, topology);
         let mut last_err = TransportError::Timeout("OpenIntro");
+        // One id for all attempts: a late answer to an earlier one is as good.
+        let (request_id, mut answers) = self.requests.expect_one();
 
         for attempt in 0..self.config.control_max_attempts {
             let ttl_secs = self
@@ -492,22 +469,12 @@ impl EndpointCore {
                 self.config.max_pow_iterations,
             )?;
 
-            let sig_input = open_intro_signing_bytes(&blinded_id, epoch_id, ttl_secs);
+            let sig_input =
+                open_intro_signing_bytes(&relay.relay_id, &blinded_id, epoch_id, ttl_secs);
             let signature = blinded_kp.sign(&sig_input)?;
 
-            let (ack_tx, ack_rx) = oneshot::channel();
-            {
-                let mut d = self
-                    .demux
-                    .lock()
-                    .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
-                d.open_intro_waiters
-                    .entry(blinded_id)
-                    .or_default()
-                    .push(ack_tx);
-            }
-
             let msg = RelayMessage::OpenIntro {
+                request_id,
                 blinded_peer_id: blinded_id,
                 epoch_id,
                 ttl_secs,
@@ -526,24 +493,29 @@ impl EndpointCore {
                 continue;
             }
 
-            match tokio::time::timeout(self.config.control_retry_interval * 2, ack_rx).await {
-                Ok(Ok(info)) => {
-                    self.update_pow_hint(relay.relay_id, info.current_difficulty_bits);
-                    if info.accepted {
+            match tokio::time::timeout(self.config.control_retry_interval * 2, answers.next()).await
+            {
+                Ok(Some(RelayMessage::OpenIntroAck {
+                    accepted,
+                    current_difficulty_bits,
+                    reject_reason,
+                    ..
+                })) => {
+                    self.update_pow_hint(relay.relay_id, current_difficulty_bits);
+                    if accepted {
                         return Ok(());
                     }
-                    if info.reject_reason == Some(RelayRejectReason::InsufficientPow) {
-                        difficulty = info.current_difficulty_bits.max(difficulty);
+                    if reject_reason == Some(RelayRejectReason::InsufficientPow) {
+                        difficulty = current_difficulty_bits.max(difficulty);
                         last_err =
                             TransportError::RelayRejected(RelayRejectReason::InsufficientPow);
                         continue;
                     }
                     last_err = TransportError::RelayRejected(
-                        info.reject_reason
-                            .unwrap_or(RelayRejectReason::InvalidRequest),
+                        reject_reason.unwrap_or(RelayRejectReason::InvalidRequest),
                     );
                 }
-                Ok(Err(_)) => return Err(TransportError::Closed),
+                Ok(_) => last_err = TransportError::Protocol("relay answered something else"),
                 Err(_) => {
                     last_err = TransportError::Timeout("OpenIntroAck");
                 }
@@ -563,6 +535,7 @@ impl EndpointCore {
         let mut difficulty = self.pow_bits_for(&relay.relay_id, topology);
         let mut last_err = TransportError::Timeout("DepositWakeCapsule");
         let binding = deposit_wake_pow_binding(capsule);
+        let (request_id, mut answers) = self.requests.expect_one();
 
         for attempt in 0..self.config.control_max_attempts {
             // Adjust capsule TTL slightly on retry after timeout only if needed; note that
@@ -590,19 +563,8 @@ impl EndpointCore {
                 self.config.max_pow_iterations,
             )?;
 
-            let (ack_tx, ack_rx) = oneshot::channel();
-            {
-                let mut d = self
-                    .demux
-                    .lock()
-                    .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
-                d.deposit_wake_waiters
-                    .entry(capsule.capsule_id)
-                    .or_default()
-                    .push(ack_tx);
-            }
-
             let encoded = RelayMessage::DepositWakeCapsule {
+                request_id,
                 capsule: attempt_capsule,
                 pow,
             }
@@ -618,24 +580,29 @@ impl EndpointCore {
                 continue;
             }
 
-            match tokio::time::timeout(self.config.control_retry_interval * 2, ack_rx).await {
-                Ok(Ok(info)) => {
-                    self.update_pow_hint(relay.relay_id, info.current_difficulty_bits);
-                    if info.accepted {
+            match tokio::time::timeout(self.config.control_retry_interval * 2, answers.next()).await
+            {
+                Ok(Some(RelayMessage::DepositWakeAck {
+                    accepted,
+                    current_difficulty_bits,
+                    reject_reason,
+                    ..
+                })) => {
+                    self.update_pow_hint(relay.relay_id, current_difficulty_bits);
+                    if accepted {
                         return Ok(());
                     }
-                    if info.reject_reason == Some(RelayRejectReason::InsufficientPow) {
-                        difficulty = info.current_difficulty_bits.max(difficulty);
+                    if reject_reason == Some(RelayRejectReason::InsufficientPow) {
+                        difficulty = current_difficulty_bits.max(difficulty);
                         last_err =
                             TransportError::RelayRejected(RelayRejectReason::InsufficientPow);
                         continue;
                     }
                     return Err(TransportError::RelayRejected(
-                        info.reject_reason
-                            .unwrap_or(RelayRejectReason::InvalidRequest),
+                        reject_reason.unwrap_or(RelayRejectReason::InvalidRequest),
                     ));
                 }
-                Ok(Err(_)) => return Err(TransportError::Closed),
+                Ok(_) => last_err = TransportError::Protocol("relay answered something else"),
                 Err(_) => {
                     last_err = TransportError::Timeout("DepositWakeAck");
                 }
@@ -655,23 +622,16 @@ impl EndpointCore {
         let blinded_target = blinded_kp.blinded_peer_id();
         let epoch_id = topology.epoch_id();
         let timestamp_secs = self.current_logical_secs();
-        let mut nonce = [0u8; 16];
-        OsRng.fill_bytes(&mut nonce);
+        let (nonce, mut answers) = self.requests.expect_one();
 
-        let sig_input = poll_wake_signing_bytes(&blinded_target, epoch_id, timestamp_secs, &nonce);
+        let sig_input = poll_wake_signing_bytes(
+            &relay.relay_id,
+            &blinded_target,
+            epoch_id,
+            timestamp_secs,
+            &nonce,
+        );
         let signature = blinded_kp.sign(&sig_input)?;
-
-        let (resp_tx, resp_rx) = oneshot::channel();
-        {
-            let mut d = self
-                .demux
-                .lock()
-                .map_err(|_| TransportError::Protocol("demux lock poisoned"))?;
-            d.poll_wake_waiters
-                .entry(blinded_target)
-                .or_default()
-                .push(resp_tx);
-        }
 
         let encoded = RelayMessage::PollWakeCapsules {
             blinded_target,
@@ -689,9 +649,9 @@ impl EndpointCore {
             .send_anonymous(&relay.address, encoded, POLL_WAKE_REPLY_SURBS)
             .await?;
 
-        match tokio::time::timeout(self.config.control_retry_interval * 2, resp_rx).await {
-            Ok(Ok(capsules)) => Ok(capsules),
-            Ok(Err(_)) => Err(TransportError::Closed),
+        match tokio::time::timeout(self.config.control_retry_interval * 2, answers.next()).await {
+            Ok(Some(RelayMessage::PollWakeResponse { capsules, .. })) => Ok(capsules),
+            Ok(_) => Err(TransportError::Protocol("relay answered something else")),
             Err(_) => Err(TransportError::Timeout("PollWakeResponse")),
         }
     }
@@ -912,6 +872,7 @@ impl BlindEndpoint {
             config,
             gateway_pool,
             demux: Mutex::new(DemuxTables::new()),
+            requests: Arc::default(),
             shutdown_tx,
             shutdown_rx: shutdown_rx.clone(),
         });
@@ -1110,6 +1071,7 @@ impl BlindEndpoint {
             initiator_peer_id: self.core.identity.peer_id(),
             session_id,
             epoch_id: topology.epoch_id(),
+            issued_at_secs: self.core.current_logical_secs(),
             return_paths: rx_paths.iter().map(|p| p.spec).collect(),
             traffic_profile,
             alpn,
@@ -1146,15 +1108,26 @@ impl BlindEndpoint {
         let places = self.core.meeting_places(rendezvous_nodes);
         let call_order = places.call_order();
 
-        let deliver_msg = RelayMessage::DeliverIntro {
-            blinded_target,
-            epoch_id: topology.epoch_id(),
-            frame: m1_frame,
+        // Every relay gets its own request, and all answers count until the end of the call. On a
+        // slow line an answer often comes when the next relay has already been asked.
+        let relays: Vec<&RelayDescriptor> = places.separate.iter().chain(&places.shared).collect();
+        let mut answers = self.core.requests.expect(relays.len());
+        let mut messages: HashMap<RelayId, Vec<u8>> = HashMap::new();
+        let mut asked: HashMap<RequestId, RelayId> = HashMap::new();
+        for (relay, &request_id) in relays.iter().zip(answers.ids()) {
+            let message = RelayMessage::DeliverIntro {
+                request_id,
+                blinded_target,
+                epoch_id: topology.epoch_id(),
+                frame: m1_frame.clone(),
+            };
+            messages.insert(relay.relay_id, message.encode()?);
+            asked.insert(request_id, relay.relay_id);
         }
-        .encode()?;
 
         let deadline = Instant::now() + self.core.config.dial_timeout;
-        let mut offline_nodes: HashSet<RelayId> = HashSet::new();
+        // What each relay said last: whether it could hand over the call.
+        let mut said: HashMap<RelayId, bool> = HashMap::new();
         let mut m2_frame_opt: Option<FixedWireFrame> = None;
         let mut peer_offline = false;
         let mut node_cursor = 0usize;
@@ -1163,27 +1136,18 @@ impl BlindEndpoint {
             let target_relay = call_order[node_cursor % call_order.len()];
             node_cursor = node_cursor.wrapping_add(1);
 
-            let (ack_tx, ack_rx) = oneshot::channel();
-            {
-                if let Ok(mut d) = self.core.demux.lock() {
-                    d.deliver_intro_waiters
-                        .entry(blinded_target)
-                        .or_default()
-                        .push(ack_tx);
-                }
+            if let Some(message) = messages.get(&target_relay.relay_id) {
+                let _ = self
+                    .core
+                    .gateway_pool
+                    .send_anonymous(&target_relay.address, message.clone(), 1)
+                    .await;
             }
-
-            let _ = self
-                .core
-                .gateway_pool
-                .send_anonymous(&target_relay.address, deliver_msg.clone(), 1)
-                .await;
 
             let mut retry_sleep =
                 Box::pin(tokio::time::sleep(self.core.config.control_retry_interval));
-            tokio::pin!(ack_rx);
 
-            let mut got_ack = false;
+            let mut extended = false;
             loop {
                 tokio::select! {
                     biased;
@@ -1193,22 +1157,34 @@ impl BlindEndpoint {
                         }
                         break;
                     }
-                    ack_res = &mut ack_rx, if !got_ack => {
-                        got_ack = true;
-                        if let Ok(info) = ack_res {
-                            if info.delivered {
-                                offline_nodes.clear();
-                                // Relay confirmed m1 was forwarded to the listener's intro slot;
-                                // give the responder ample time to open its disjoint Rx channels
-                                // and return Noise_IK m2 before consuming another intro SURB.
-                                let extended = self.core.config.control_retry_interval * 3;
-                                retry_sleep.as_mut().reset(Instant::now() + extended);
-                            } else if info.reject_reason == Some(RelayRejectReason::PeerOffline) {
-                                offline_nodes.insert(target_relay.relay_id);
-                                peer_offline = places
+                    Some(answer) = answers.next() => {
+                        let RelayMessage::DeliverIntroAck { request_id, delivered, reject_reason } =
+                            answer
+                        else {
+                            continue;
+                        };
+                        let Some(&relay_id) = asked.get(&request_id) else {
+                            continue;
+                        };
+                        if delivered {
+                            said.clear();
+                            said.insert(relay_id, true);
+                            // Relay confirmed m1 was forwarded to the listener's intro slot;
+                            // give the responder ample time to open its disjoint Rx channels
+                            // and return Noise_IK m2 before consuming another intro SURB.
+                            if !extended {
+                                extended = true;
+                                let patience = self.core.config.control_retry_interval * 3;
+                                retry_sleep.as_mut().reset(Instant::now() + patience);
+                            }
+                        } else if reject_reason == Some(RelayRejectReason::PeerOffline) {
+                            said.insert(relay_id, false);
+                            peer_offline = !said.values().any(|delivered| *delivered)
+                                && places
                                     .preferred()
                                     .iter()
-                                    .all(|relay| offline_nodes.contains(&relay.relay_id));
+                                    .all(|relay| said.contains_key(&relay.relay_id));
+                            if peer_offline || relay_id == target_relay.relay_id {
                                 break;
                             }
                         }
@@ -1223,6 +1199,7 @@ impl BlindEndpoint {
                 break;
             }
         }
+        drop(answers);
 
         // 5A. Live intro succeeded!
         if let Some(m2_frame) = m2_frame_opt {
@@ -1310,6 +1287,7 @@ impl BlindEndpoint {
                         for p in &rx_paths {
                             if let Ok(enc) = (RelayMessage::ReplenishSurbs {
                                 token: p.spec.token,
+                                close_secret: p.close_secret,
                                 surb_count: 8,
                             })
                             .encode()
@@ -1605,22 +1583,16 @@ fn spawn_demux_loop(
     })
 }
 
-fn deliver_to_live_waiter<T>(waiters: &mut Vec<oneshot::Sender<T>>, value: T) {
-    let mut pending = Some(value);
-    while !waiters.is_empty() {
-        let waiter = waiters.remove(0);
-        if let Some(val) = pending.take() {
-            match waiter.send(val) {
-                Ok(()) => break,
-                Err(returned) => {
-                    pending = Some(returned);
-                }
-            }
-        }
-    }
-}
-
 fn route_inbound_message(core: &Arc<EndpointCore>, msg: RelayMessage) {
+    if let RelayMessage::OpenIntroAck { request_id, .. }
+    | RelayMessage::DeliverIntroAck { request_id, .. }
+    | RelayMessage::DepositWakeAck { request_id, .. }
+    | RelayMessage::PollWakeResponse { request_id, .. } = msg
+    {
+        core.requests.answer(&request_id, msg);
+        return;
+    }
+
     let Ok(mut d) = core.demux.lock() else {
         return;
     };
@@ -1641,83 +1613,9 @@ fn route_inbound_message(core: &Arc<EndpointCore>, msg: RelayMessage) {
                 });
             }
         }
-        RelayMessage::OpenIntroAck {
-            blinded_peer_id,
-            accepted,
-            current_difficulty_bits,
-            reject_reason,
-            ..
-        } => {
-            if let Some(waiters) = d.open_intro_waiters.get_mut(&blinded_peer_id) {
-                deliver_to_live_waiter(
-                    waiters,
-                    OpenIntroAckInfo {
-                        accepted,
-                        current_difficulty_bits,
-                        reject_reason,
-                    },
-                );
-                if waiters.is_empty() {
-                    d.open_intro_waiters.remove(&blinded_peer_id);
-                }
-            }
-        }
-        RelayMessage::DeliverIntroAck {
-            blinded_target,
-            delivered,
-            reject_reason,
-        } => {
-            if let Some(waiters) = d.deliver_intro_waiters.get_mut(&blinded_target) {
-                deliver_to_live_waiter(
-                    waiters,
-                    DeliverIntroAckInfo {
-                        delivered,
-                        reject_reason,
-                    },
-                );
-                if waiters.is_empty() {
-                    d.deliver_intro_waiters.remove(&blinded_target);
-                }
-            }
-        }
-        RelayMessage::DepositWakeAck {
-            capsule_id,
-            accepted,
-            current_difficulty_bits,
-            reject_reason,
-        } => {
-            if let Some(waiters) = d.deposit_wake_waiters.get_mut(&capsule_id) {
-                deliver_to_live_waiter(
-                    waiters,
-                    DepositWakeAckInfo {
-                        accepted,
-                        current_difficulty_bits,
-                        reject_reason,
-                    },
-                );
-                if waiters.is_empty() {
-                    d.deposit_wake_waiters.remove(&capsule_id);
-                }
-            }
-        }
-        RelayMessage::PollWakeResponse {
-            blinded_target,
-            capsules,
-        } => {
-            if let Some(waiters) = d.poll_wake_waiters.get_mut(&blinded_target) {
-                deliver_to_live_waiter(waiters, capsules);
-                if waiters.is_empty() {
-                    d.poll_wake_waiters.remove(&blinded_target);
-                }
-            }
-        }
-        RelayMessage::DeliverIntro {
-            blinded_target,
-            epoch_id,
-            frame,
-        } => {
+        RelayMessage::IncomingIntro { epoch_id, frame } => {
             if let Some(ref tx) = d.intro_inbound_tx {
-                let _ = tx.try_send((blinded_target, epoch_id, frame));
+                let _ = tx.try_send((epoch_id, frame));
             }
         }
         RelayMessage::ForwardCell { token, frame } => {
@@ -1754,8 +1652,13 @@ fn route_inbound_message(core: &Arc<EndpointCore>, msg: RelayMessage) {
         | RelayMessage::ReplenishSurbs { .. }
         | RelayMessage::CloseChannel { .. }
         | RelayMessage::OpenIntro { .. }
+        | RelayMessage::DeliverIntro { .. }
         | RelayMessage::DepositWakeCapsule { .. }
-        | RelayMessage::PollWakeCapsules { .. } => {}
+        | RelayMessage::PollWakeCapsules { .. }
+        | RelayMessage::OpenIntroAck { .. }
+        | RelayMessage::DeliverIntroAck { .. }
+        | RelayMessage::DepositWakeAck { .. }
+        | RelayMessage::PollWakeResponse { .. } => {}
     }
 }
 
@@ -1866,7 +1769,7 @@ fn spawn_intro_restock(core: &Arc<EndpointCore>) {
 
 fn spawn_listener_accept_loop(
     core: Arc<EndpointCore>,
-    mut intro_rx: mpsc::Receiver<(BlindedPeerId, u64, FixedWireFrame)>,
+    mut intro_rx: mpsc::Receiver<(u64, FixedWireFrame)>,
     accept_tx: mpsc::Sender<BlindStream>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -1936,7 +1839,7 @@ fn spawn_listener_accept_loop(
                     spawn_intro_restock(&core);
                 }
                 incoming = intro_rx.recv() => {
-                    let Some((_blinded_target, epoch_id, frame)) = incoming else {
+                    let Some((epoch_id, frame)) = incoming else {
                         break;
                     };
                     if core.topology_for_epoch(epoch_id).is_none() {
@@ -1960,6 +1863,10 @@ fn spawn_listener_accept_loop(
                     };
                     if hs.verify_remote_peer(&intro.initiator_peer_id).is_err() {
                         warn!("listener rejected IntroDescriptor with mismatched PeerId");
+                        continue;
+                    }
+                    if !intro.is_recent(core.current_logical_secs(), MAX_CALL_AGE_SECS) {
+                        debug!("listener ignored an old call, or the clock of one side is wrong");
                         continue;
                     }
 
@@ -2224,6 +2131,10 @@ async fn poll_and_spawn_wake_sessions(
                 trace!("listener ignored undecryptable or unauthenticated WakeCapsule");
                 continue;
             };
+            if !intro.is_recent(core.current_logical_secs(), MAX_WAKE_CALL_AGE_SECS) {
+                debug!("listener ignored an old wake capsule");
+                continue;
+            }
             {
                 let Ok(mut state) = shared.lock() else {
                     continue;

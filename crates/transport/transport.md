@@ -183,7 +183,7 @@ All paths open in parallel. If a chosen relay does not answer, another unused re
 
 `accept` returns the next connected stream. For every introduction the listener:
 
-1. Opens the Noise IK message and checks that the caller owns the `PeerId` it claims.
+1. Opens the Noise IK message and checks that the caller owns the `PeerId` it claims. Ignores a call that says it was made more than 10 minutes ago, or in the future. For a wake capsule the limit is 40 minutes.
 2. Ignores repeats of the same session id. If the caller repeats the message because the answer was lost, it gets the same answer again. The last 1024 calls are remembered.
 3. Opens its own receive paths on relays that the caller does not use to receive.
 4. Answers over all of the caller's paths.
@@ -214,6 +214,8 @@ The order in step 3 protects the caller. A call needs an answer, so it carries t
 - **Shared relays** are asked only when the separate ones bring no connection, or when there are none. Two peers can have the same three rendezvous relays: with 5 relays this happens to 1 pair in 10, with 10 relays to fewer than 1 in 100.
 
 A relay that is separate today can become one of the caller's own in a later epoch. If the caller has not restarted in between, that relay can then tell who made the earlier call.
+
+On a slow line, a relay often answers when the next one has already been asked. Such late answers count as well.
 
 On the real network, dialing takes several seconds or more, because each step crosses the mixnet.
 

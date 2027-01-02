@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use core_crypto::{derive_pow_challenge, solve_pow, EpochSeed, IdentityKeypair, PeerId, RelayId};
+use core_crypto::{
+    derive_pow_challenge, solve_pow, EpochSeed, IdentityKeypair, NoiseHandshake, PeerId, RelayId,
+    RendezvousToken,
+};
 use mixnet_adapter::{
     BlindInboundPacket, BlindRelayEndpoint, LoopbackMixnet, MixnetAddress, MixnetBackend,
     MixnetError, ReplySurb,
@@ -17,13 +20,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use transport::{BlindEndpoint, EpochTopology, RelayDescriptor, TransportConfig};
 use wire::{
-    deposit_wake_pow_binding, RelayMessage, WakeCapsule, MAX_WAKE_SEALED_PAYLOAD_SIZE,
-    WIRE_PROTOCOL_VERSION,
+    deposit_wake_pow_binding, FixedWireFrame, IntroDescriptor, RelayMessage, RelayPathSpec,
+    TrafficProfile, WakeCapsule, MAX_WAKE_SEALED_PAYLOAD_SIZE, WIRE_PROTOCOL_VERSION,
 };
 
 const EPOCH: u64 = 1;
 const SEED: [u8; 32] = [0x77; 32];
 const PEER_SILENCE: Duration = Duration::from_secs(1);
+
+fn unix_now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.expect("clock").as_secs()
+}
 
 type Calls = Arc<Mutex<Vec<(MixnetAddress, Vec<u8>)>>>;
 
@@ -108,12 +116,67 @@ impl Cluster {
             .expect("endpoint")
     }
 
+    /// Call a peer as a caller that only knows how to begin, and says it did so at `issued_at_secs`.
+    async fn call_from(&self, target: &PeerId, issued_at_secs: u64) {
+        let (blinded_target, rendezvous) = self.topology.rendezvous_nodes(target, 3).expect("at");
+        let caller = IdentityKeypair::generate(&mut OsRng);
+        let intro = IntroDescriptor {
+            version: WIRE_PROTOCOL_VERSION,
+            initiator_peer_id: caller.peer_id(),
+            session_id: RendezvousToken::random(&mut OsRng).as_bytes()[..16]
+                .try_into()
+                .unwrap(),
+            epoch_id: EPOCH,
+            issued_at_secs,
+            return_paths: vec![RelayPathSpec {
+                path_id: 1,
+                relay_id: rendezvous[0].relay_id,
+                token: RendezvousToken::random(&mut OsRng),
+                initial_surb_credit: 8,
+                generation: 1,
+            }],
+            traffic_profile: TrafficProfile::default_elastic_bulk(),
+            alpn: Vec::new(),
+        };
+        let prologue = b"nym-blind-transport/v1/session-ik";
+        let mut noise = NoiseHandshake::new_ik_initiator(&caller, target, prologue).expect("noise");
+        let first = noise
+            .write_message(&intro.encode().expect("encode"))
+            .expect("first message");
+        let message = RelayMessage::DeliverIntro {
+            request_id: [1; 16],
+            blinded_target,
+            epoch_id: EPOCH,
+            frame: FixedWireFrame::pack_handshake(&first, &mut OsRng).expect("frame"),
+        };
+        let client = self.mixnet.spawn_client(None).await.expect("client");
+        client
+            .send_anonymous(&rendezvous[0].address, message.encode().expect("encode"), 1)
+            .await
+            .expect("send");
+        let answer = client.recv().await.expect("answer");
+        assert!(matches!(
+            RelayMessage::decode(&answer),
+            Ok(RelayMessage::DeliverIntroAck {
+                delivered: true,
+                ..
+            })
+        ));
+    }
+
+    fn channels_opened(&self) -> u64 {
+        self.relays
+            .iter()
+            .map(|relay| relay.stats().channels_opened)
+            .sum()
+    }
+
     /// Fill the wake slots of a peer with capsules that only waste space.
     async fn deposit_junk(&self, target: &PeerId, count: u8) {
         let (blinded_target, rendezvous) = self.topology.rendezvous_nodes(target, 3).expect("at");
         let client = self.mixnet.spawn_client(None).await.expect("client");
         let seed = EpochSeed::from_bytes(SEED);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = unix_now();
         for relay in rendezvous {
             for id in 0..count {
                 let capsule = WakeCapsule {
@@ -124,10 +187,14 @@ impl Cluster {
                     ttl_secs: 600,
                     sealed_payload: vec![id; MAX_WAKE_SEALED_PAYLOAD_SIZE],
                 };
-                let challenge = derive_pow_challenge(&relay.relay_id, &seed, now.as_secs() / 60);
+                let challenge = derive_pow_challenge(&relay.relay_id, &seed, now / 60);
                 let binding = deposit_wake_pow_binding(&capsule);
                 let pow = solve_pow(&challenge, &binding, 8, 1_000_000).expect("pow");
-                let message = RelayMessage::DepositWakeCapsule { capsule, pow };
+                let message = RelayMessage::DepositWakeCapsule {
+                    request_id: [id; 16],
+                    capsule,
+                    pow,
+                };
                 let message = message.encode().expect("encode");
                 client
                     .send_anonymous(&relay.address, message, 1)
@@ -224,4 +291,25 @@ async fn large_junk_does_not_hold_up_a_real_wake_capsule() {
         .expect("accept");
     let (stream, _caller) = dialing.await.expect("join");
     stream.expect("dial");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_does_no_work_for_a_call_from_another_time() {
+    let cluster = Cluster::new().await;
+    let callee = IdentityKeypair::generate(&mut OsRng);
+    let callee_id = callee.peer_id();
+    let callee = cluster.endpoint(callee, false).await;
+    let _listener = callee.listen().await.expect("listen");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let now = unix_now();
+    cluster.call_from(&callee_id, now - 700).await;
+    cluster.call_from(&callee_id, now + 700).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(cluster.channels_opened(), 0);
+
+    // Clocks that are some minutes apart are fine.
+    cluster.call_from(&callee_id, now - 400).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(cluster.channels_opened(), 2);
 }

@@ -12,14 +12,15 @@ use rand::RngCore;
 use wire::{
     close_channel_commit, deposit_wake_pow_binding, open_channel_pow_binding,
     open_intro_pow_binding, open_intro_signing_bytes, poll_wake_signing_bytes, FixedWireFrame,
-    IntroDescriptor, RelayMessage, RelayPathSpec, RelayRejectReason, TrafficProfile, WakeCapsule,
-    WIRE_PROTOCOL_VERSION,
+    IntroDescriptor, RelayMessage, RelayPathSpec, RelayRejectReason, RequestId, TrafficProfile,
+    WakeCapsule, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::{BlindRelay, GraceEpoch, RelayConfig, RelayEpochs};
 
 const PRIMARY_EPOCH: u64 = 2;
 const GRACE_EPOCH: u64 = 1;
+const REQUEST: RequestId = [0xEE; 16];
 
 fn now_bucket() -> u64 {
     SystemTime::now()
@@ -91,7 +92,7 @@ impl Harness {
             let decoded = RelayMessage::decode(&raw).expect("decode ack");
             // DeliverIntro also forwards the handshake frame to the listener intro SURB.
             // The same test client minted those SURBs, so skip the forwarded intro.
-            if matches!(decoded, RelayMessage::DeliverIntro { .. }) {
+            if matches!(decoded, RelayMessage::IncomingIntro { .. }) {
                 continue;
             }
             return decoded;
@@ -126,10 +127,16 @@ fn open_intro_msg(
     let binding = open_intro_pow_binding(&blinded_id, epoch_id, ttl_secs);
     let pow = harness.solve(seed, &binding);
     let signature = blinded
-        .sign(&open_intro_signing_bytes(&blinded_id, epoch_id, ttl_secs))
+        .sign(&open_intro_signing_bytes(
+            &harness.relay_id,
+            &blinded_id,
+            epoch_id,
+            ttl_secs,
+        ))
         .expect("sign intro");
     (
         RelayMessage::OpenIntro {
+            request_id: REQUEST,
             blinded_peer_id: blinded_id,
             epoch_id,
             ttl_secs,
@@ -163,6 +170,7 @@ async fn relay_accepts_intro_wake_and_channel_pow_for_primary_and_grace_epochs()
     match h
         .roundtrip(
             RelayMessage::DeliverIntro {
+                request_id: REQUEST,
                 blinded_target: grace_blinded,
                 epoch_id: GRACE_EPOCH,
                 frame: frame.clone(),
@@ -178,6 +186,7 @@ async fn relay_accepts_intro_wake_and_channel_pow_for_primary_and_grace_epochs()
     match h
         .roundtrip(
             RelayMessage::DeliverIntro {
+                request_id: REQUEST,
                 blinded_target: primary_blinded,
                 epoch_id: PRIMARY_EPOCH,
                 frame,
@@ -208,6 +217,7 @@ async fn relay_accepts_intro_wake_and_channel_pow_for_primary_and_grace_epochs()
     match h
         .roundtrip(
             RelayMessage::DeliverIntro {
+                request_id: REQUEST,
                 blinded_target: unknown,
                 epoch_id: GRACE_EPOCH,
                 frame: FixedWireFrame::pack_handshake(b"missing", &mut OsRng).expect("frame"),
@@ -280,6 +290,7 @@ async fn relay_accepts_intro_wake_and_channel_pow_for_primary_and_grace_epochs()
         initiator_peer_id: anna.peer_id(),
         session_id: [7u8; 16],
         epoch_id: GRACE_EPOCH,
+        issued_at_secs: unix_now(),
         return_paths: vec![RelayPathSpec {
             path_id: 1,
             relay_id: h.relay_id,
@@ -304,6 +315,7 @@ async fn relay_accepts_intro_wake_and_channel_pow_for_primary_and_grace_epochs()
     match h
         .roundtrip(
             RelayMessage::DepositWakeCapsule {
+                request_id: REQUEST,
                 capsule,
                 pow: h.solve(&h.grace_seed, &wake_binding),
             },
@@ -322,6 +334,7 @@ async fn relay_accepts_intro_wake_and_channel_pow_for_primary_and_grace_epochs()
     let timestamp_secs = unix_now();
     let signature = john_kp
         .sign(&poll_wake_signing_bytes(
+            &h.relay_id,
             &john_blinded,
             GRACE_EPOCH,
             timestamp_secs,
@@ -354,10 +367,16 @@ async fn relay_ignores_a_poll_from_another_time() {
         .derive_blinded(PRIMARY_EPOCH, &h.primary_seed)
         .expect("blinded");
     let blinded_target = blinded.blinded_peer_id();
+    let relay_id = h.relay_id;
     let poll = |nonce: u8, timestamp_secs: u64| {
         let nonce = [nonce; 16];
-        let signed =
-            poll_wake_signing_bytes(&blinded_target, PRIMARY_EPOCH, timestamp_secs, &nonce);
+        let signed = poll_wake_signing_bytes(
+            &relay_id,
+            &blinded_target,
+            PRIMARY_EPOCH,
+            timestamp_secs,
+            &nonce,
+        );
         RelayMessage::PollWakeCapsules {
             blinded_target,
             epoch_id: PRIMARY_EPOCH,
@@ -381,6 +400,65 @@ async fn relay_ignores_a_poll_from_another_time() {
     assert!(more.is_err(), "answered a poll that it had to ignore");
 }
 
+/// One of the relays of a listener gets its signatures, and tries to use them at the others.
+#[tokio::test]
+async fn relay_rejects_signatures_made_for_another_relay() {
+    let mut h = Harness::spawn(None).await;
+    let peer = IdentityKeypair::generate(&mut OsRng);
+    let (own, id) = open_intro_msg(&peer, PRIMARY_EPOCH, &h.primary_seed, &h);
+    assert!(matches!(
+        h.roundtrip(own, 4).await,
+        RelayMessage::OpenIntroAck { accepted: true, .. }
+    ));
+
+    let here = h.relay_id;
+    h.relay_id = RelayId::from_bytes([0xB7; 32]);
+    let (elsewhere, _) = open_intro_msg(&peer, PRIMARY_EPOCH, &h.primary_seed, &h);
+    h.relay_id = here;
+    let RelayMessage::OpenIntro { signature, .. } = elsewhere else {
+        panic!("expected OpenIntro");
+    };
+    // More work than needed, because the work of the real registration counts only once.
+    let challenge = derive_pow_challenge(&here, &h.primary_seed, now_bucket());
+    let binding = open_intro_pow_binding(&id, PRIMARY_EPOCH, 120);
+    let stolen = RelayMessage::OpenIntro {
+        request_id: REQUEST,
+        blinded_peer_id: id,
+        epoch_id: PRIMARY_EPOCH,
+        ttl_secs: 120,
+        pow: solve_pow(&challenge, &binding, 14, 5_000_000).expect("pow"),
+        signature,
+    };
+    match h.roundtrip(stolen, 4).await {
+        RelayMessage::OpenIntroAck { reject_reason, .. } => {
+            assert_eq!(reject_reason, Some(RelayRejectReason::InvalidSignature));
+        }
+        other => panic!("expected OpenIntroAck, got {other:?}"),
+    }
+
+    let blinded = peer
+        .derive_blinded(PRIMARY_EPOCH, &h.primary_seed)
+        .expect("blinded");
+    let now = unix_now();
+    let poll = |relay_id: &RelayId, nonce: RequestId| {
+        let signed = poll_wake_signing_bytes(relay_id, &id, PRIMARY_EPOCH, now, &nonce);
+        RelayMessage::PollWakeCapsules {
+            blinded_target: id,
+            epoch_id: PRIMARY_EPOCH,
+            timestamp_secs: now,
+            nonce,
+            signature: blinded.sign(&signed).expect("sign"),
+        }
+    };
+    h.send_no_ack(poll(&RelayId::from_bytes([0xB7; 32]), [1; 16]), 1)
+        .await;
+    // Only the second one is answered.
+    match h.roundtrip(poll(&here, [2; 16]), 1).await {
+        RelayMessage::PollWakeResponse { request_id, .. } => assert_eq!(request_id, [2; 16]),
+        other => panic!("expected PollWakeResponse, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn relay_enforces_blinded_peer_id_isolation_between_epochs() {
     let mut h = Harness::spawn(None).await;
@@ -400,6 +478,7 @@ async fn relay_enforces_blinded_peer_id_isolation_between_epochs() {
     match h
         .roundtrip(
             RelayMessage::DeliverIntro {
+                request_id: REQUEST,
                 blinded_target: primary_blinded,
                 epoch_id: PRIMARY_EPOCH,
                 frame: FixedWireFrame::pack_handshake(b"wrong-epoch-slot", &mut OsRng)
@@ -466,6 +545,7 @@ async fn relay_rejects_expired_grace_epoch_but_keeps_open_channels() {
     match h
         .roundtrip(
             RelayMessage::DeliverIntro {
+                request_id: REQUEST,
                 blinded_target: grace_blinded,
                 epoch_id: GRACE_EPOCH,
                 frame: FixedWireFrame::pack_handshake(b"expired", &mut OsRng).expect("frame"),
@@ -491,6 +571,7 @@ async fn relay_rejects_expired_grace_epoch_but_keeps_open_channels() {
         initiator_peer_id: anna.peer_id(),
         session_id: [1u8; 16],
         epoch_id: GRACE_EPOCH,
+        issued_at_secs: unix_now(),
         return_paths: vec![RelayPathSpec {
             path_id: 1,
             relay_id: h.relay_id,
@@ -515,6 +596,7 @@ async fn relay_rejects_expired_grace_epoch_but_keeps_open_channels() {
     match h
         .roundtrip(
             RelayMessage::DepositWakeCapsule {
+                request_id: REQUEST,
                 capsule,
                 pow: h.solve(&h.grace_seed, &wake_binding),
             },
@@ -538,6 +620,7 @@ async fn relay_rejects_expired_grace_epoch_but_keeps_open_channels() {
     let kp = peer.derive_blinded(GRACE_EPOCH, &h.grace_seed).expect("kp");
     let signature = kp
         .sign(&poll_wake_signing_bytes(
+            &h.relay_id,
             &grace_blinded,
             GRACE_EPOCH,
             timestamp_secs,
@@ -680,12 +763,13 @@ async fn a_running_relay_changes_epoch_and_keeps_open_channels() {
         let blinded = peer.derive_blinded(epoch_id, seed).expect("blinded");
         let id = blinded.blinded_peer_id();
         RelayMessage::OpenIntro {
+            request_id: REQUEST,
             blinded_peer_id: id,
             epoch_id,
             ttl_secs: 120,
             pow: pow(seed, &open_intro_pow_binding(&id, epoch_id, 120)),
             signature: blinded
-                .sign(&open_intro_signing_bytes(&id, epoch_id, 120))
+                .sign(&open_intro_signing_bytes(&relay_id, &id, epoch_id, 120))
                 .expect("signature"),
         }
     };

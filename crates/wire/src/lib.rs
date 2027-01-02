@@ -25,7 +25,7 @@ pub use frame::{
 pub use relay::{
     close_channel_commit, deposit_wake_pow_binding, open_channel_pow_binding,
     open_intro_pow_binding, open_intro_signing_bytes, poll_wake_signing_bytes, RelayMessage,
-    RelayRejectReason,
+    RelayRejectReason, RequestId,
 };
 pub use wake::WakeCapsule;
 

@@ -244,6 +244,7 @@ proptest! {
         recipient_seed in any::<[u8; 32]>(),
         epoch_seed_bytes in any::<[u8; 32]>(),
         epoch_id in any::<u64>(),
+        issued_at_secs in any::<u64>(),
         session_id in any::<[u8; 16]>(),
         capsule_id in any::<[u8; 16]>(),
         ttl_secs in 1u32..=3600,
@@ -261,6 +262,7 @@ proptest! {
             initiator_peer_id: sender.peer_id(),
             session_id,
             epoch_id,
+            issued_at_secs,
             return_paths,
             traffic_profile,
             alpn,
@@ -332,6 +334,7 @@ proptest! {
             },
             RelayMessage::ReplenishSurbs {
                 token,
+                close_secret: close_commit,
                 surb_count: 32,
             },
             RelayMessage::ForwardCell {
@@ -343,7 +346,12 @@ proptest! {
                 close_secret: close_commit,
             },
             RelayMessage::DeliverIntro {
+                request_id: [0x5Bu8; 16],
                 blinded_target: blinded,
+                epoch_id: 1,
+                frame: frame.clone(),
+            },
+            RelayMessage::IncomingIntro {
                 epoch_id: 1,
                 frame,
             },

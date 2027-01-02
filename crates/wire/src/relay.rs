@@ -1,4 +1,4 @@
-use core_crypto::{BlindedPeerId, PowSolution, RendezvousToken, SignatureBytes};
+use core_crypto::{BlindedPeerId, PowSolution, RelayId, RendezvousToken, SignatureBytes};
 use serde::{Deserialize, Serialize};
 
 use crate::error::WireError;
@@ -12,6 +12,9 @@ const OPEN_INTRO_POW_DOMAIN: &[u8] = b"nym-blind-transport/v1/pow/open-intro";
 const OPEN_INTRO_SIG_DOMAIN: &[u8] = b"nym-blind-transport/v1/sig/open-intro";
 const DEPOSIT_WAKE_POW_DOMAIN: &str = "nym-blind-transport/v1/pow/deposit-wake";
 const POLL_WAKE_SIG_DOMAIN: &[u8] = b"nym-blind-transport/v1/sig/poll-wake";
+
+/// Random id of a request. The relay repeats it in the answer and learns nothing from it.
+pub type RequestId = [u8; 16];
 
 /// Reason returned by a blind relay when rejecting an admission or delivery request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,7 +47,8 @@ pub enum RelayMessage {
     /// Open a blind `(RendezvousToken -> SURB queue)` splicing slot (PoW-gated).
     OpenChannel {
         token: RendezvousToken,
-        /// `BLAKE3(CLOSE_COMMIT_DOMAIN || close_secret)` authorizing later early close.
+        /// `BLAKE3(CLOSE_COMMIT_DOMAIN || close_secret)`. Whoever knows the secret owns the
+        /// channel: only the owner can replenish or close it.
         close_commit: [u8; 32],
         ttl_secs: u32,
         pow: PowSolution,
@@ -62,8 +66,12 @@ pub enum RelayMessage {
     /// If the sender attaches `surb_count + 1` SURBs on the mixnet layer, the relay
     /// consumes the first SURB to return [`RelayMessage::ReplenishSurbsAck`] with the
     /// exact remaining SURB queue depth (eliminating SURB drift under packet loss).
+    ///
+    /// The peer that sends into the channel knows the token too, so the token alone is not
+    /// enough. Only the relay sees the secret.
     ReplenishSurbs {
         token: RendezvousToken,
+        close_secret: [u8; 32],
         surb_count: u16,
     },
     /// Exact ground-truth SURB queue depth acknowledgement for `ReplenishSurbs`.
@@ -83,6 +91,7 @@ pub enum RelayMessage {
     },
     /// Register a live intro SURB slot at a deterministic epoch rendezvous node.
     OpenIntro {
+        request_id: RequestId,
         blinded_peer_id: BlindedPeerId,
         epoch_id: u64,
         ttl_secs: u32,
@@ -92,7 +101,7 @@ pub enum RelayMessage {
     },
     /// Relay acknowledgement for `OpenIntro`.
     OpenIntroAck {
-        blinded_peer_id: BlindedPeerId,
+        request_id: RequestId,
         accepted: bool,
         granted_ttl_secs: u32,
         current_difficulty_bits: u8,
@@ -100,24 +109,26 @@ pub enum RelayMessage {
     },
     /// Attempt live intro delivery to a peer's epoch-blinded rendezvous slot.
     DeliverIntro {
+        request_id: RequestId,
         blinded_target: BlindedPeerId,
         epoch_id: u64,
         frame: FixedWireFrame,
     },
     /// Relay status reply for `DeliverIntro` (if `PeerOffline`, dialer deposits `WakeCapsule`).
     DeliverIntroAck {
-        blinded_target: BlindedPeerId,
+        request_id: RequestId,
         delivered: bool,
         reject_reason: Option<RelayRejectReason>,
     },
     /// Deposit an encrypted `WakeCapsule` into the target slot's bounded ring-buffer.
     DepositWakeCapsule {
+        request_id: RequestId,
         capsule: WakeCapsule,
         pow: PowSolution,
     },
     /// Relay acknowledgement for `DepositWakeCapsule`.
     DepositWakeAck {
-        capsule_id: [u8; 16],
+        request_id: RequestId,
         accepted: bool,
         current_difficulty_bits: u8,
         reject_reason: Option<RelayRejectReason>,
@@ -127,14 +138,22 @@ pub enum RelayMessage {
         blinded_target: BlindedPeerId,
         epoch_id: u64,
         timestamp_secs: u64,
-        nonce: [u8; 16],
+        /// Also the id of this request.
+        nonce: RequestId,
         /// Blinded Ed25519 signature over [`poll_wake_signing_bytes`].
         signature: SignatureBytes,
     },
     /// Batch of `WakeCapsule`s returned to the authenticated polling peer.
     PollWakeResponse {
-        blinded_target: BlindedPeerId,
+        /// The nonce of the poll.
+        request_id: RequestId,
         capsules: Vec<WakeCapsule>,
+    },
+    /// A call that the relay hands to the listener. It carries only what the listener needs, so
+    /// that it fits in one Nym packet.
+    IncomingIntro {
+        epoch_id: u64,
+        frame: FixedWireFrame,
     },
 }
 
@@ -171,7 +190,8 @@ impl RelayMessage {
             | Self::DeliverIntro { .. }
             | Self::DeliverIntroAck { .. }
             | Self::DepositWakeAck { .. }
-            | Self::PollWakeCapsules { .. } => {}
+            | Self::PollWakeCapsules { .. }
+            | Self::IncomingIntro { .. } => {}
         }
         Ok(())
     }
@@ -248,13 +268,17 @@ pub fn open_intro_pow_binding(
 }
 
 /// Canonical Ed25519 signing input for `RelayMessage::OpenIntro`.
+///
+/// It names the relay, so that one relay cannot use the signature at another.
 pub fn open_intro_signing_bytes(
+    relay_id: &RelayId,
     blinded_peer_id: &BlindedPeerId,
     epoch_id: u64,
     ttl_secs: u32,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(OPEN_INTRO_SIG_DOMAIN.len() + 32 + 8 + 4);
+    let mut buf = Vec::with_capacity(OPEN_INTRO_SIG_DOMAIN.len() + 32 + 32 + 8 + 4);
     buf.extend_from_slice(OPEN_INTRO_SIG_DOMAIN);
+    buf.extend_from_slice(relay_id.as_bytes());
     buf.extend_from_slice(blinded_peer_id.as_bytes());
     buf.extend_from_slice(&epoch_id.to_le_bytes());
     buf.extend_from_slice(&ttl_secs.to_le_bytes());
@@ -275,14 +299,18 @@ pub fn deposit_wake_pow_binding(capsule: &WakeCapsule) -> [u8; 32] {
 }
 
 /// Canonical Ed25519 signing input for `RelayMessage::PollWakeCapsules`.
+///
+/// It names the relay, so that one relay cannot use the signature at another.
 pub fn poll_wake_signing_bytes(
+    relay_id: &RelayId,
     blinded_target: &BlindedPeerId,
     epoch_id: u64,
     timestamp_secs: u64,
     nonce: &[u8; 16],
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(POLL_WAKE_SIG_DOMAIN.len() + 32 + 8 + 8 + 16);
+    let mut buf = Vec::with_capacity(POLL_WAKE_SIG_DOMAIN.len() + 32 + 32 + 8 + 8 + 16);
     buf.extend_from_slice(POLL_WAKE_SIG_DOMAIN);
+    buf.extend_from_slice(relay_id.as_bytes());
     buf.extend_from_slice(blinded_target.as_bytes());
     buf.extend_from_slice(&epoch_id.to_le_bytes());
     buf.extend_from_slice(&timestamp_secs.to_le_bytes());
@@ -293,7 +321,7 @@ pub fn poll_wake_signing_bytes(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use core_crypto::{derive_pow_challenge, solve_pow, EpochSeed, IdentityKeypair, RelayId};
+    use core_crypto::{derive_pow_challenge, solve_pow, EpochSeed, IdentityKeypair};
     use rand::rngs::OsRng;
 
     use super::*;
@@ -308,10 +336,11 @@ mod tests {
         let binding = open_intro_pow_binding(&blinded.blinded_peer_id(), 3, 120);
         let challenge = derive_pow_challenge(&relay_id, &seed, 1);
         let pow = solve_pow(&challenge, &binding, 8, 100_000).expect("pow");
-        let sig_bytes = open_intro_signing_bytes(&blinded.blinded_peer_id(), 3, 120);
+        let sig_bytes = open_intro_signing_bytes(&relay_id, &blinded.blinded_peer_id(), 3, 120);
         let sig = blinded.sign(&sig_bytes).expect("sign");
 
         let msg = RelayMessage::OpenIntro {
+            request_id: [5; 16],
             blinded_peer_id: blinded.blinded_peer_id(),
             epoch_id: 3,
             ttl_secs: 120,
@@ -333,6 +362,57 @@ mod tests {
     }
 
     #[test]
+    fn a_signature_for_one_relay_says_nothing_to_another() {
+        let seed = EpochSeed::from_bytes([0x21u8; 32]);
+        let peer = IdentityKeypair::generate(&mut OsRng);
+        let blinded = peer.derive_blinded(3, &seed).expect("blinded");
+        let id = blinded.blinded_peer_id();
+        let (one, other) = (RelayId::from_bytes([1; 32]), RelayId::from_bytes([2; 32]));
+
+        let signed = blinded.sign(&open_intro_signing_bytes(&one, &id, 3, 120));
+        let signed = signed.expect("sign");
+        assert!(id
+            .verify(&open_intro_signing_bytes(&one, &id, 3, 120), &signed)
+            .is_ok());
+        assert!(id
+            .verify(&open_intro_signing_bytes(&other, &id, 3, 120), &signed)
+            .is_err());
+
+        let nonce = [4; 16];
+        let signed = blinded.sign(&poll_wake_signing_bytes(&one, &id, 3, 99, &nonce));
+        let signed = signed.expect("sign");
+        assert!(id
+            .verify(&poll_wake_signing_bytes(&one, &id, 3, 99, &nonce), &signed)
+            .is_ok());
+        assert!(id
+            .verify(
+                &poll_wake_signing_bytes(&other, &id, 3, 99, &nonce),
+                &signed
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn what_a_relay_hands_over_fits_in_one_nym_packet() {
+        // That much fits in a request, see `wire.md`. An answer has a little more room.
+        const ROOM: usize = 1581;
+        let frame = FixedWireFrame::pack_handshake(b"call", &mut OsRng).expect("pack");
+        let messages = [
+            RelayMessage::IncomingIntro {
+                epoch_id: u64::MAX,
+                frame: frame.clone(),
+            },
+            RelayMessage::ForwardCell {
+                token: RendezvousToken::random(&mut OsRng),
+                frame,
+            },
+        ];
+        for message in messages {
+            assert!(message.encode().expect("encode").len() <= ROOM);
+        }
+    }
+
+    #[test]
     fn relay_message_rejects_excessive_wake_batch() {
         let peer = IdentityKeypair::generate(&mut OsRng);
         let seed = EpochSeed::from_bytes([0x11u8; 32]);
@@ -350,7 +430,7 @@ mod tests {
             .collect();
 
         let msg = RelayMessage::PollWakeResponse {
-            blinded_target: blinded,
+            request_id: [5; 16],
             capsules,
         };
         assert!(matches!(

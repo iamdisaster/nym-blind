@@ -140,18 +140,20 @@ All values must be at least 1.
 
 ## Relay messages
 
-Requests go from a peer to a relay. Replies come back through a SURB that the peer attached.
+Requests go from a peer to a relay. Replies come back through a SURB that the peer attached. Answers arrive in any order, so each one repeats the token or the random `request_id` of its request. The id says nothing about the peer.
 
 | Request | Reply | Purpose |
 | --- | --- | --- |
 | `OpenChannel { token, close_commit, ttl_secs, pow }` | `OpenChannelAck` | Open a channel named by a random token |
-| `ReplenishSurbs { token, surb_count }` | `ReplenishSurbsAck { token, remaining_surbs }` | Give the channel more SURBs |
+| `ReplenishSurbs { token, close_secret, surb_count }` | `ReplenishSurbsAck { token, remaining_surbs }` | Give the channel more SURBs. Only its owner knows the secret; the peer that sends into it knows just the token |
 | `ForwardCell { token, frame }` | None | Push one frame to the owner of the channel |
 | `CloseChannel { token, close_secret }` | None | Close early by revealing the secret behind `close_commit` |
-| `OpenIntro { blinded_peer_id, epoch_id, ttl_secs, pow, signature }` | `OpenIntroAck` | Register as reachable under a blinded id |
-| `DeliverIntro { blinded_target, epoch_id, frame }` | `DeliverIntroAck { blinded_target, delivered, reject_reason }` | Hand an introduction to a listener |
-| `DepositWakeCapsule { capsule, pow }` | `DepositWakeAck` | Leave a capsule for an offline peer |
-| `PollWakeCapsules { blinded_target, epoch_id, timestamp_secs, nonce, signature }` | `PollWakeResponse { blinded_target, capsules }` | Collect stored capsules |
+| `OpenIntro { request_id, blinded_peer_id, epoch_id, ttl_secs, pow, signature }` | `OpenIntroAck` | Register as reachable under a blinded id |
+| `DeliverIntro { request_id, blinded_target, epoch_id, frame }` | `DeliverIntroAck { request_id, delivered, reject_reason }` | Hand an introduction to a listener |
+| `DepositWakeCapsule { request_id, capsule, pow }` | `DepositWakeAck` | Leave a capsule for an offline peer |
+| `PollWakeCapsules { blinded_target, epoch_id, timestamp_secs, nonce, signature }` | `PollWakeResponse { request_id, capsules }` | Collect stored capsules. The nonce is the id of the request |
+
+A relay hands a call to the listener as `IncomingIntro { epoch_id, frame }`, through a SURB of its registration.
 
 `OpenChannelAck` and `OpenIntroAck` carry `accepted`, `granted_ttl_secs`, `current_difficulty_bits` and `reject_reason`. `DepositWakeAck` has the same fields except the TTL. The difficulty in the reply lets the sender retry with enough work.
 
@@ -179,11 +181,11 @@ These helpers build the exact bytes that are hashed or signed. Integers are litt
 | `close_channel_commit(secret)` | The close secret (BLAKE3 commitment) |
 | `open_channel_pow_binding` | Token, close commitment, TTL |
 | `open_intro_pow_binding` | Blinded id, epoch, TTL |
-| `open_intro_signing_bytes` | Blinded id, epoch, TTL |
+| `open_intro_signing_bytes` | Relay, blinded id, epoch, TTL |
 | `deposit_wake_pow_binding` | The whole capsule |
-| `poll_wake_signing_bytes` | Blinded id, epoch, timestamp, nonce |
+| `poll_wake_signing_bytes` | Relay, blinded id, epoch, timestamp, nonce |
 
-Work done for one request cannot be moved to another, because the request itself is part of the input. Each helper has its own domain string.
+Work done for one request cannot be moved to another, because the request itself is part of the input. The signatures name the relay, so a relay that receives one cannot use it at another. Each helper has its own domain string.
 
 ## Intro descriptor
 
@@ -195,6 +197,7 @@ Work done for one request cannot be moved to another, because the request itself
 | `initiator_peer_id` | Who is calling |
 | `session_id` | 16 random bytes; duplicates are recognised by it |
 | `epoch_id` | Epoch of the call |
+| `issued_at_secs` | Unix time of the call. `is_recent` checks it |
 | `return_paths` | 1 to 8 `RelayPathSpec`: where the callee must send |
 | `traffic_profile` | Requested profile |
 | `alpn` | Application tag, at most 64 bytes |

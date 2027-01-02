@@ -18,7 +18,7 @@ use tracing::{debug, trace, warn};
 use wire::{
     close_channel_commit, deposit_wake_pow_binding, open_channel_pow_binding,
     open_intro_pow_binding, open_intro_signing_bytes, poll_wake_signing_bytes, RelayMessage,
-    RelayRejectReason, MAX_WAKE_POLL_BATCH,
+    RelayRejectReason, RequestId, MAX_WAKE_POLL_BATCH,
 };
 
 use crate::config::{RelayConfig, RelayEpochs};
@@ -61,6 +61,14 @@ struct ChannelSlot {
     /// Lease length granted at open; every `ReplenishSurbs` starts it again.
     granted_ttl: Duration,
     expires_at: Instant,
+}
+
+impl ChannelSlot {
+    fn belongs_to(&self, close_secret: &[u8; 32]) -> bool {
+        self.close_commit
+            .ct_eq(&close_channel_commit(close_secret))
+            .into()
+    }
 }
 
 struct IntroSlot {
@@ -357,8 +365,13 @@ impl BlindRelay {
                 self.handle_open_channel(token, close_commit, ttl_secs, pow, &mut surbs)
                     .await;
             }
-            RelayMessage::ReplenishSurbs { token, surb_count } => {
-                self.handle_replenish_surbs(token, surb_count, surbs).await;
+            RelayMessage::ReplenishSurbs {
+                token,
+                close_secret,
+                surb_count,
+            } => {
+                self.handle_replenish_surbs(token, close_secret, surb_count, surbs)
+                    .await;
             }
             RelayMessage::ForwardCell { token, frame } => {
                 self.handle_forward_cell(token, frame).await;
@@ -370,6 +383,7 @@ impl BlindRelay {
                 self.handle_close_channel(token, close_secret);
             }
             RelayMessage::OpenIntro {
+                request_id,
                 blinded_peer_id,
                 epoch_id,
                 ttl_secs,
@@ -377,6 +391,7 @@ impl BlindRelay {
                 signature,
             } => {
                 self.handle_open_intro(
+                    request_id,
                     blinded_peer_id,
                     epoch_id,
                     ttl_secs,
@@ -387,17 +402,23 @@ impl BlindRelay {
                 .await;
             }
             RelayMessage::DeliverIntro {
+                request_id,
                 blinded_target,
                 epoch_id,
                 frame,
             } => {
                 let ack_surb = surbs.pop_front();
-                self.handle_deliver_intro(blinded_target, epoch_id, frame, ack_surb)
+                self.handle_deliver_intro(request_id, blinded_target, epoch_id, frame, ack_surb)
                     .await;
             }
-            RelayMessage::DepositWakeCapsule { capsule, pow } => {
+            RelayMessage::DepositWakeCapsule {
+                request_id,
+                capsule,
+                pow,
+            } => {
                 let ack_surb = surbs.pop_front();
-                self.handle_deposit_wake(capsule, pow, ack_surb).await;
+                self.handle_deposit_wake(request_id, capsule, pow, ack_surb)
+                    .await;
             }
             RelayMessage::PollWakeCapsules {
                 blinded_target,
@@ -423,7 +444,8 @@ impl BlindRelay {
             | RelayMessage::OpenIntroAck { .. }
             | RelayMessage::DeliverIntroAck { .. }
             | RelayMessage::DepositWakeAck { .. }
-            | RelayMessage::PollWakeResponse { .. } => {
+            | RelayMessage::PollWakeResponse { .. }
+            | RelayMessage::IncomingIntro { .. } => {
                 self.stats.malformed_packets += 1;
             }
         }
@@ -541,6 +563,7 @@ impl BlindRelay {
     async fn handle_replenish_surbs(
         &mut self,
         token: RendezvousToken,
+        close_secret: [u8; 32],
         surb_count: u16,
         mut incoming: VecDeque<ReplySurb>,
     ) {
@@ -553,7 +576,12 @@ impl BlindRelay {
             None
         };
 
-        let remaining = if let Some(slot) = self.channels.get_mut(&token) {
+        // The other peer knows the token too. For anybody but the owner there is no such channel.
+        let slot = self
+            .channels
+            .get_mut(&token)
+            .filter(|slot| slot.belongs_to(&close_secret));
+        let remaining = if let Some(slot) = slot {
             if slot.expires_at <= now {
                 self.channels.remove(&token);
                 self.stats.channels_expired += 1;
@@ -631,19 +659,20 @@ impl BlindRelay {
     }
 
     fn handle_close_channel(&mut self, token: RendezvousToken, close_secret: [u8; 32]) {
-        let computed = close_channel_commit(&close_secret);
         let authorized = self
             .channels
             .get(&token)
-            .is_some_and(|slot| bool::from(slot.close_commit.ct_eq(&computed)));
+            .is_some_and(|slot| slot.belongs_to(&close_secret));
         if authorized {
             self.channels.remove(&token);
             self.stats.channels_closed += 1;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_open_intro(
         &mut self,
+        request_id: RequestId,
         blinded_peer_id: BlindedPeerId,
         epoch_id: u64,
         ttl_secs: u32,
@@ -659,7 +688,7 @@ impl BlindRelay {
             self.send_ack(
                 ack_surb,
                 RelayMessage::OpenIntroAck {
-                    blinded_peer_id,
+                    request_id,
                     accepted: false,
                     granted_ttl_secs: 0,
                     current_difficulty_bits: required_bits,
@@ -677,7 +706,7 @@ impl BlindRelay {
             self.send_ack(
                 ack_surb,
                 RelayMessage::OpenIntroAck {
-                    blinded_peer_id,
+                    request_id,
                     accepted: false,
                     granted_ttl_secs: 0,
                     current_difficulty_bits: required_bits,
@@ -688,13 +717,14 @@ impl BlindRelay {
             return;
         }
 
-        let sig_input = open_intro_signing_bytes(&blinded_peer_id, epoch_id, ttl_secs);
+        let sig_input =
+            open_intro_signing_bytes(&self.config.relay_id, &blinded_peer_id, epoch_id, ttl_secs);
         if blinded_peer_id.verify(&sig_input, &signature).is_err() {
             self.stats.signatures_rejected += 1;
             self.send_ack(
                 ack_surb,
                 RelayMessage::OpenIntroAck {
-                    blinded_peer_id,
+                    request_id,
                     accepted: false,
                     granted_ttl_secs: 0,
                     current_difficulty_bits: required_bits,
@@ -713,7 +743,7 @@ impl BlindRelay {
                 self.send_ack(
                     ack_surb,
                     RelayMessage::OpenIntroAck {
-                        blinded_peer_id,
+                        request_id,
                         accepted: false,
                         granted_ttl_secs: 0,
                         current_difficulty_bits: self.current_channel_difficulty(),
@@ -751,7 +781,7 @@ impl BlindRelay {
         self.send_ack(
             ack_surb,
             RelayMessage::OpenIntroAck {
-                blinded_peer_id,
+                request_id,
                 accepted: true,
                 granted_ttl_secs: granted_ttl.as_secs().min(u64::from(u32::MAX)) as u32,
                 current_difficulty_bits: new_diff,
@@ -763,6 +793,7 @@ impl BlindRelay {
 
     async fn handle_deliver_intro(
         &mut self,
+        request_id: RequestId,
         blinded_target: BlindedPeerId,
         epoch_id: u64,
         frame: wire::FixedWireFrame,
@@ -776,7 +807,7 @@ impl BlindRelay {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DeliverIntroAck {
-                    blinded_target,
+                    request_id,
                     delivered: false,
                     reject_reason: Some(RelayRejectReason::EpochMismatch),
                 },
@@ -785,13 +816,7 @@ impl BlindRelay {
             return;
         }
 
-        let encoded = match (RelayMessage::DeliverIntro {
-            blinded_target,
-            epoch_id,
-            frame,
-        })
-        .encode()
-        {
+        let encoded = match (RelayMessage::IncomingIntro { epoch_id, frame }).encode() {
             Ok(bytes) => bytes,
             Err(_) => {
                 self.stats.malformed_packets += 1;
@@ -829,7 +854,7 @@ impl BlindRelay {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DeliverIntroAck {
-                    blinded_target,
+                    request_id,
                     delivered: true,
                     reject_reason: None,
                 },
@@ -840,7 +865,7 @@ impl BlindRelay {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DeliverIntroAck {
-                    blinded_target,
+                    request_id,
                     delivered: false,
                     reject_reason: Some(RelayRejectReason::PeerOffline),
                 },
@@ -851,19 +876,19 @@ impl BlindRelay {
 
     async fn handle_deposit_wake(
         &mut self,
+        request_id: RequestId,
         capsule: wire::WakeCapsule,
         pow: PowSolution,
         ack_surb: Option<ReplySurb>,
     ) {
         let now = Instant::now();
-        let capsule_id = capsule.capsule_id;
         let required_bits = self.current_wake_difficulty();
 
         let Some(epoch_seed) = self.accepted_epoch_seed(capsule.epoch_id) else {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DepositWakeAck {
-                    capsule_id,
+                    request_id,
                     accepted: false,
                     current_difficulty_bits: required_bits,
                     reject_reason: Some(RelayRejectReason::EpochMismatch),
@@ -880,7 +905,7 @@ impl BlindRelay {
             self.send_ack(
                 ack_surb,
                 RelayMessage::DepositWakeAck {
-                    capsule_id,
+                    request_id,
                     accepted: false,
                     current_difficulty_bits: required_bits,
                     reject_reason: Some(reason),
@@ -896,7 +921,7 @@ impl BlindRelay {
                 self.send_ack(
                     ack_surb,
                     RelayMessage::DepositWakeAck {
-                        capsule_id,
+                        request_id,
                         accepted: true,
                         current_difficulty_bits: new_diff,
                         reject_reason: None,
@@ -908,7 +933,7 @@ impl BlindRelay {
                 self.send_ack(
                     ack_surb,
                     RelayMessage::DepositWakeAck {
-                        capsule_id,
+                        request_id,
                         accepted: false,
                         current_difficulty_bits: self.current_wake_difficulty(),
                         reject_reason: Some(reason),
@@ -924,7 +949,7 @@ impl BlindRelay {
         blinded_target: BlindedPeerId,
         epoch_id: u64,
         timestamp_secs: u64,
-        nonce: [u8; 16],
+        nonce: RequestId,
         signature: core_crypto::SignatureBytes,
         reply_surb: Option<ReplySurb>,
     ) {
@@ -956,7 +981,13 @@ impl BlindRelay {
             }
         }
 
-        let sig_input = poll_wake_signing_bytes(&blinded_target, epoch_id, timestamp_secs, &nonce);
+        let sig_input = poll_wake_signing_bytes(
+            &self.config.relay_id,
+            &blinded_target,
+            epoch_id,
+            timestamp_secs,
+            &nonce,
+        );
         if blinded_target.verify(&sig_input, &signature).is_err() {
             self.stats.signatures_rejected += 1;
             return;
@@ -971,7 +1002,7 @@ impl BlindRelay {
         self.send_ack(
             reply_surb,
             RelayMessage::PollWakeResponse {
-                blinded_target,
+                request_id: nonce,
                 capsules,
             },
         )

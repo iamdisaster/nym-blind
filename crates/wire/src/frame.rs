@@ -121,6 +121,8 @@ pub struct IntroDescriptor {
     pub session_id: [u8; 16],
     /// Epoch during which this intro was created.
     pub epoch_id: u64,
+    /// Unix time at which this intro was created. Old ones are ignored, see [`Self::is_recent`].
+    pub issued_at_secs: u64,
     /// Blind receive paths opened by the initiator where the responder should Tx back.
     pub return_paths: Vec<RelayPathSpec>,
     /// Requested traffic profile for the primary stream.
@@ -148,6 +150,11 @@ impl IntroDescriptor {
             });
         }
         Ok(())
+    }
+
+    /// Whether this intro was made at most `max_age_secs` before, or after, `now_secs`.
+    pub fn is_recent(&self, now_secs: u64, max_age_secs: u64) -> bool {
+        now_secs.abs_diff(self.issued_at_secs) <= max_age_secs
     }
 
     /// Validate and serialize to compact binary postcard format.
@@ -910,6 +917,7 @@ mod tests {
             initiator_peer_id: alice.peer_id(),
             session_id: [1u8; 16],
             epoch_id: 5,
+            issued_at_secs: 1_800_000_000,
             return_paths: paths,
             traffic_profile: TrafficProfile::default_elastic_bulk(),
             alpn: b"echo/1".to_vec(),
@@ -921,6 +929,7 @@ mod tests {
             initiator_peer_id: alice.peer_id(),
             session_id: [1u8; 16],
             epoch_id: 5,
+            issued_at_secs: 1_800_000_000,
             return_paths: sample_paths(20, 2),
             traffic_profile: TrafficProfile::default_constant_rate(),
             alpn: vec![b'x'; MAX_ALPN_LEN + 1],

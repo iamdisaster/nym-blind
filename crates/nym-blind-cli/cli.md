@@ -352,7 +352,7 @@ It counts from the **next** epoch, so that everybody has seen it by then. `--fro
 | Symptom | Cause and remedy |
 | --- | --- |
 | `remote peer is offline at all rendezvous nodes` | The peer is not listening, or uses a different topology. With `--enable-wake`, `dial` waits for it |
-| `transport operation timed out` | Relays do not answer. Check that they are running, and that epoch id and seed match. Otherwise try again |
+| `transport operation timed out` | Relays do not answer. Check that they are running, that epoch id and seed match, and that relays and peers were built from the same code. Otherwise try again |
 | `insufficient valid signatures` | The manifest lacks signatures |
 | `manifest declares untrusted authority` | Add the missing `--trust-authority`, or do not use the file |
 | ``unknown field `version` `` | A signed file was given to `--unsigned-topology`. Use `--topology` |

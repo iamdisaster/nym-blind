@@ -12,6 +12,7 @@ use crate::{BlindRelay, RelayConfig};
 
 const LEASE: Duration = Duration::from_millis(600);
 const TTL_SECS: u32 = 600;
+const SECRET: [u8; 32] = [0x44; 32];
 
 struct Harness {
     relay: BlindRelay,
@@ -39,7 +40,7 @@ impl Harness {
             client,
         };
 
-        let close_commit = close_channel_commit(&[0x44; 32]);
+        let close_commit = close_channel_commit(&SECRET);
         let bucket = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
@@ -90,10 +91,15 @@ impl Harness {
 
     /// Adds one SURB and returns how many the relay reports for the channel.
     async fn replenish(&mut self, token: RendezvousToken) -> u16 {
+        self.replenish_with(token, SECRET).await
+    }
+
+    async fn replenish_with(&mut self, token: RendezvousToken, close_secret: [u8; 32]) -> u16 {
         match self
             .roundtrip(
                 RelayMessage::ReplenishSurbs {
                     token,
+                    close_secret,
                     surb_count: 1,
                 },
                 2,
@@ -132,5 +138,23 @@ async fn channel_without_replenishment_still_expires() {
     tokio::time::sleep(LEASE / 2).await;
     assert_eq!(harness.replenish(token).await, 5);
     tokio::time::sleep(LEASE + LEASE / 4).await;
+    assert_eq!(harness.replenish(token).await, 0);
+}
+
+#[tokio::test]
+async fn only_the_owner_can_replenish_a_channel() {
+    let token = RendezvousToken::from_bytes([0x77; 32]);
+    let mut harness = Harness::with_open_channel(token).await;
+
+    // The other peer knows the token, but not the secret. It adds nothing and learns nothing.
+    for _ in 0..3 {
+        assert_eq!(harness.replenish_with(token, [0x45; 32]).await, 0);
+    }
+    assert_eq!(harness.replenish(token).await, 5);
+
+    // It cannot keep an abandoned channel open either.
+    tokio::time::sleep(LEASE * 2 / 3).await;
+    assert_eq!(harness.replenish_with(token, [0x45; 32]).await, 0);
+    tokio::time::sleep(LEASE * 2 / 3).await;
     assert_eq!(harness.replenish(token).await, 0);
 }

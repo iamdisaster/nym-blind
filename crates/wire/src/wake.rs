@@ -177,6 +177,7 @@ mod tests {
             initiator_peer_id: alice.peer_id(),
             session_id: [0xABu8; 16],
             epoch_id,
+            issued_at_secs: 1_800_000_000,
             return_paths: vec![
                 RelayPathSpec {
                     path_id: 1,

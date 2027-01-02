@@ -16,6 +16,13 @@ use wire::{
     RelayPathSpec, TrafficProfile, WakeCapsule, WIRE_PROTOCOL_VERSION,
 };
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
 #[tokio::test]
 #[ignore = "requires live Nym mixnet network"]
 async fn live_nym_blind_relay_splice_and_wake_capsule_roundtrip() {
@@ -123,6 +130,7 @@ async fn live_nym_blind_relay_splice_and_wake_capsule_roundtrip() {
         initiator_peer_id: anna_id.peer_id(),
         session_id: [7u8; 16],
         epoch_id,
+        issued_at_secs: unix_now(),
         return_paths: vec![RelayPathSpec {
             path_id: 1,
             relay_id,
@@ -147,6 +155,7 @@ async fn live_nym_blind_relay_splice_and_wake_capsule_roundtrip() {
     let wake_binding = deposit_wake_pow_binding(&capsule);
     let wake_pow = solve_pow(&challenge, &wake_binding, 8, 5_000_000).expect("wake PoW");
     let deposit_msg = RelayMessage::DepositWakeCapsule {
+        request_id: [3; 16],
         capsule,
         pow: wake_pow,
     };
@@ -170,12 +179,10 @@ async fn live_nym_blind_relay_splice_and_wake_capsule_roundtrip() {
 
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
-    let timestamp_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs();
+    let timestamp_secs = unix_now();
     let poll_sig = john_blinded_kp
         .sign(&poll_wake_signing_bytes(
+            &relay_id,
             &john_blinded_id,
             epoch_id,
             timestamp_secs,
@@ -200,10 +207,10 @@ async fn live_nym_blind_relay_splice_and_wake_capsule_roundtrip() {
         .expect("recv poll resp");
     match RelayMessage::decode(&raw_poll_resp).expect("decode poll resp") {
         RelayMessage::PollWakeResponse {
-            blinded_target,
+            request_id,
             capsules,
         } => {
-            assert_eq!(blinded_target, john_blinded_id);
+            assert_eq!(request_id, nonce);
             assert_eq!(capsules.len(), 1);
             let opened_intro = capsules[0].open_intro(&john_id).expect("open WakeCapsule");
             assert_eq!(opened_intro.initiator_peer_id, anna_id.peer_id());
