@@ -265,7 +265,7 @@ Relays built before this renewal was added (January 2027) drop every channel aft
 
 `DepositWakeCapsule` stores a capsule for an offline peer, against proof of work. A second copy with the same id is not stored again. When a slot or the whole store is full, the oldest capsule makes room.
 
-`PollWakeCapsules` returns up to 8 capsules, oldest first, and deletes them. It needs a signature with the blinded key and a nonce not seen before. The signed timestamp is not compared with the clock.
+`PollWakeCapsules` returns up to 8 capsules with at most 7500 bytes together, oldest first, and deletes them. Capsules that do not fit stay for the next poll. It needs a signature with the blinded key, a nonce not seen before, and a timestamp at most 150 seconds away from the clock of the relay (half of `poll_nonce_ttl`). Other polls get no answer.
 
 ### Protection against overload
 
@@ -291,7 +291,7 @@ Relays built before this renewal was added (January 2027) drop every channel aft
 | `max_total_wake_capsules` | 512 | Capsules in total |
 | `max_wake_ttl` | 1800 s | Longest lifetime of a capsule |
 | `sweep_interval` | 10 s | How often expired entries are removed |
-| `poll_nonce_ttl` | 300 s | How long poll nonces are remembered |
+| `poll_nonce_ttl` | 300 s | How long poll nonces are remembered. The timestamp of a poll may be off by half of it |
 
 Peers ask for 600 seconds by default. A longer request is shortened to the maximum.
 

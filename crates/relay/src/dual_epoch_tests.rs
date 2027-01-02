@@ -347,6 +347,41 @@ async fn relay_accepts_intro_wake_and_channel_pow_for_primary_and_grace_epochs()
 }
 
 #[tokio::test]
+async fn relay_ignores_a_poll_from_another_time() {
+    let mut h = Harness::spawn(None).await;
+    let peer = IdentityKeypair::generate(&mut OsRng);
+    let blinded = peer
+        .derive_blinded(PRIMARY_EPOCH, &h.primary_seed)
+        .expect("blinded");
+    let blinded_target = blinded.blinded_peer_id();
+    let poll = |nonce: u8, timestamp_secs: u64| {
+        let nonce = [nonce; 16];
+        let signed =
+            poll_wake_signing_bytes(&blinded_target, PRIMARY_EPOCH, timestamp_secs, &nonce);
+        RelayMessage::PollWakeCapsules {
+            blinded_target,
+            epoch_id: PRIMARY_EPOCH,
+            timestamp_secs,
+            nonce,
+            signature: blinded.sign(&signed).expect("sign"),
+        }
+    };
+
+    let now = unix_now();
+    for (nonce, timestamp) in [(1, 0), (2, now - 200), (3, now + 200)] {
+        h.send_no_ack(poll(nonce, timestamp), 1).await;
+    }
+    // A clock that is two minutes off is fine.
+    for (nonce, timestamp) in [(4, now - 120), (5, now + 120)] {
+        let answer = h.roundtrip(poll(nonce, timestamp), 1).await;
+        assert!(matches!(answer, RelayMessage::PollWakeResponse { .. }));
+    }
+    h.send_no_ack(poll(4, now - 120), 1).await;
+    let more = tokio::time::timeout(Duration::from_millis(200), h.client.recv()).await;
+    assert!(more.is_err(), "answered a poll that it had to ignore");
+}
+
+#[tokio::test]
 async fn relay_enforces_blinded_peer_id_isolation_between_epochs() {
     let mut h = Harness::spawn(None).await;
     let peer = IdentityKeypair::generate(&mut OsRng);

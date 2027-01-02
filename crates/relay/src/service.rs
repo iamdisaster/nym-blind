@@ -936,6 +936,14 @@ impl BlindRelay {
             return;
         }
 
+        // The nonce of a request is remembered for `poll_nonce_ttl`. A request counts for half of
+        // that before and after its timestamp, so it is never accepted a second time.
+        let max_skew = self.config.poll_nonce_ttl.as_secs() / 2;
+        if self.unix_now_secs().abs_diff(timestamp_secs) > max_skew {
+            self.stats.signatures_rejected += 1;
+            return;
+        }
+
         // Reject replayed poll requests and bound replay-nonce table size in RAM.
         self.poll_nonces.retain(|_, exp| *exp > now);
         if self.poll_nonces.contains_key(&nonce) {

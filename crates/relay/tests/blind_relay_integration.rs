@@ -170,7 +170,10 @@ async fn live_nym_blind_relay_splice_and_wake_capsule_roundtrip() {
 
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
-    let timestamp_secs = 0u64;
+    let timestamp_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
     let poll_sig = john_blinded_kp
         .sign(&poll_wake_signing_bytes(
             &john_blinded_id,

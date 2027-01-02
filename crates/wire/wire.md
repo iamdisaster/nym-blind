@@ -50,6 +50,7 @@ RelayMessage                      read by the relay
 | `MAX_WAKE_CAPSULE_SIZE` | 4096 B | Encoded wake capsule |
 | `MAX_WAKE_SEALED_PAYLOAD_SIZE` | 3968 B | Ciphertext inside a capsule |
 | `MAX_WAKE_POLL_BATCH` | 8 | Capsules in one poll response |
+| `MAX_WAKE_POLL_BYTES` | 7500 B | All capsules in one poll response. That is what the reply SURBs of a poll can carry |
 | `MAX_RELAY_MESSAGE_SIZE` | 36 KiB | Any relay message |
 
 **Why 1544.** A `ForwardCell` adds 35 bytes to the frame, which makes 1579. The mixnet adapter adds a 2-byte prefix, which makes 1581. That is the most that fits in one regular Nym packet together with the reply information, so one frame costs one packet.

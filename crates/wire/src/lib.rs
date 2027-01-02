@@ -77,5 +77,11 @@ pub const MAX_WAKE_SEALED_PAYLOAD_SIZE: usize = 3968;
 /// Maximum number of `WakeCapsule`s returned in a single `PollWakeResponse`.
 pub const MAX_WAKE_POLL_BATCH: usize = 8;
 
+/// Maximum encoded bytes of all `WakeCapsule`s in a single `PollWakeResponse`.
+///
+/// The response leaves over the reply SURBs of the poll, about 1600 bytes for each. This fits in
+/// five of them. A single capsule always fits.
+pub const MAX_WAKE_POLL_BYTES: usize = 7_500;
+
 /// Strict upper bound in bytes for any serialized outer `RelayMessage` (36 KiB).
 pub const MAX_RELAY_MESSAGE_SIZE: usize = 36 * 1024;

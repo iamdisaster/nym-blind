@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use core_crypto::BlindedPeerId;
 use tokio::time::Instant;
-use wire::{RelayRejectReason, WakeCapsule, MAX_WAKE_CAPSULE_SIZE, MAX_WAKE_POLL_BATCH};
+use wire::{
+    RelayRejectReason, WakeCapsule, MAX_WAKE_CAPSULE_SIZE, MAX_WAKE_POLL_BATCH, MAX_WAKE_POLL_BYTES,
+};
 
 /// Capacity and TTL configuration for [`WakeRingBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub struct WakeStoreStats {
 #[derive(Debug)]
 struct StoredWakeCapsule {
     capsule: WakeCapsule,
+    encoded_len: usize,
     expires_at: Instant,
 }
 
@@ -141,12 +144,14 @@ impl WakeRingBuffer {
         let granted_ttl = Duration::from_secs(u64::from(capsule.ttl_secs)).min(self.config.max_ttl);
         let expires_at = now + granted_ttl;
         let capsule_id = capsule.capsule_id;
+        let encoded_len = encoded.len();
 
         self.slots
             .entry(target)
             .or_default()
             .push_back(StoredWakeCapsule {
                 capsule,
+                encoded_len,
                 expires_at,
             });
         self.global_fifo.push_back((target, capsule_id));
@@ -156,7 +161,8 @@ impl WakeRingBuffer {
     }
 
     /// Pop up to `max_batch` (clamped to [`MAX_WAKE_POLL_BATCH`]) non-expired
-    /// capsules for `blinded_target` in FIFO order.
+    /// capsules for `blinded_target` in FIFO order, and not more than [`MAX_WAKE_POLL_BYTES`].
+    /// A capsule is deleted here, so one that cannot be sent at once has to wait.
     pub fn poll(
         &mut self,
         blinded_target: &BlindedPeerId,
@@ -169,10 +175,18 @@ impl WakeRingBuffer {
         let mut out = Vec::new();
 
         if let Some(queue) = self.slots.get_mut(blinded_target) {
+            let mut bytes = 0usize;
             while out.len() < limit {
+                let fits = |next: &StoredWakeCapsule| {
+                    bytes.saturating_add(next.encoded_len) <= MAX_WAKE_POLL_BYTES
+                };
+                if !queue.front().is_some_and(fits) {
+                    break;
+                }
                 let Some(entry) = queue.pop_front() else {
                     break;
                 };
+                bytes += entry.encoded_len;
                 self.total_buffered = self.total_buffered.saturating_sub(1);
                 out.push(entry.capsule);
             }
@@ -282,6 +296,43 @@ mod tests {
             ttl_secs,
             sealed_payload: vec![id_byte; payload_len],
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_takes_only_what_its_reply_surbs_can_carry() {
+        let peer = IdentityKeypair::generate(&mut OsRng);
+        let seed = EpochSeed::from_bytes([0x56u8; 32]);
+        let target = peer.peer_id().derive_blinded(1, &seed).expect("target");
+        let mut store = WakeRingBuffer::new(WakeStoreConfig {
+            max_per_slot: 8,
+            max_total: 8,
+            max_ttl: Duration::from_secs(30),
+        });
+        let now = Instant::now();
+        for (id, len) in [
+            (1, MAX_WAKE_SEALED_PAYLOAD_SIZE),
+            (2, 2000),
+            (3, MAX_WAKE_SEALED_PAYLOAD_SIZE),
+            (4, 100),
+        ] {
+            store
+                .deposit(make_capsule(target, id, 20, len), now)
+                .expect("deposit");
+        }
+
+        // Nothing is skipped or lost, the rest comes with the next poll.
+        let mut polls = Vec::new();
+        while store.total_len() > 0 {
+            let capsules = store.poll(&target, MAX_WAKE_POLL_BATCH, now);
+            let bytes: usize = capsules
+                .iter()
+                .map(|c| c.encode_bounded().expect("encode").len())
+                .sum();
+            assert!(bytes <= MAX_WAKE_POLL_BYTES, "{bytes}");
+            polls.push(capsules.iter().map(|c| c.capsule_id[0]).collect::<Vec<_>>());
+        }
+        assert_eq!(polls, [vec![1, 2], vec![3, 4]]);
+        assert_eq!(store.stats().polled, 4);
     }
 
     #[tokio::test(start_paused = true)]

@@ -69,7 +69,8 @@ pub struct RelayConfig {
     pub max_wake_ttl: Duration,
     /// Periodic TTL eviction sweep interval.
     pub sweep_interval: Duration,
-    /// Maximum age of tracked `PollWakeCapsules` nonces for replay defense.
+    /// How long the nonce of a `PollWakeCapsules` is remembered for replay defense. The signed
+    /// timestamp of a poll may differ from the clock of the relay by half of this.
     pub poll_nonce_ttl: Duration,
 }
 
