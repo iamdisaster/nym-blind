@@ -12,7 +12,7 @@ use core_crypto::{NoiseSession, PeerId, RelayId, RendezvousToken};
 use mixnet_adapter::{GatewayPool, MixnetAddress, MixnetError};
 use rand::{rngs::OsRng, Rng};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
@@ -628,6 +628,9 @@ pub(crate) struct SessionSpawnParams {
     pub path_opener: PathOpenerFn,
     /// Optional responder handshake `m2` frame to retransmit until peer's first encrypted frame arrives.
     pub responder_m2_resend: Option<FixedWireFrame>,
+    /// Fires with the first encrypted frame of the peer. Until then, whoever started this session
+    /// may only have repeated an old call.
+    pub established: Option<oneshot::Sender<()>>,
     /// Whether this side is the initiator (should immediately send an encrypted `Ack` to confirm `m2`).
     pub send_initial_ack: bool,
 }
@@ -761,6 +764,7 @@ pub(crate) fn spawn_session(params: SessionSpawnParams) -> BlindStream {
         urgent_control_queue: VecDeque::new(),
         peer_requested_replenish: false,
         responder_m2_resend: params.responder_m2_resend,
+        established: params.established,
         last_m2_sent_at: now,
         last_handshake_ack_at: now,
         send_initial_ack: params.send_initial_ack,
@@ -842,6 +846,7 @@ struct SessionEngine {
     urgent_control_queue: VecDeque<ControlFrame>,
     peer_requested_replenish: bool,
     responder_m2_resend: Option<FixedWireFrame>,
+    established: Option<oneshot::Sender<()>>,
     last_m2_sent_at: Instant,
     last_handshake_ack_at: Instant,
     send_initial_ack: bool,
@@ -1031,7 +1036,8 @@ impl SessionEngine {
                 && !p.lost
                 && p.consecutive_replenish_failures < self.config.dead_rx_replenish_threshold
         });
-        let owes_answer = has_unsent
+        let owes_answer = self.responder_m2_resend.is_some()
+            || has_unsent
             || offer_pending
             || unreachable
             || self.keepalive_asked_at.is_some()
@@ -1200,6 +1206,9 @@ impl SessionEngine {
                 };
 
                 let was_awaiting_first_encrypted = self.responder_m2_resend.take().is_some();
+                if let Some(established) = self.established.take() {
+                    let _ = established.send(());
+                }
                 self.stats.frames_received += 1;
                 self.awaiting_peer_since = None;
                 self.last_peer_frame_at = now;

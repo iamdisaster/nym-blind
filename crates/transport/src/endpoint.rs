@@ -20,12 +20,14 @@ use wire::{
     close_channel_commit, deposit_wake_pow_binding, open_channel_pow_binding,
     open_intro_pow_binding, open_intro_signing_bytes, poll_wake_signing_bytes, ControlFrame,
     FixedFrameType, FixedWireFrame, IntroDescriptor, RelayMessage, RelayPathSpec,
-    RelayRejectReason, TrafficProfile, WakeCapsule, WIRE_PROTOCOL_VERSION,
+    RelayRejectReason, TrafficProfile, WakeCapsule, MAX_WAKE_CAPSULE_SIZE, MAX_WAKE_POLL_BATCH,
+    MAX_WAKE_POLL_BYTES, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::config::TransportConfig;
 use crate::epochs::Topologies;
 use crate::error::TransportError;
+use crate::recent::Recent;
 use crate::session::{
     spawn_session, BlindStream, OpenedRxPath, PathOpenRequest, PathOpenResult, PathOpenerFn,
     RemoteTxPath, SessionInbound, SessionSpawnParams, TokenCleanupFn,
@@ -35,6 +37,8 @@ use crate::topology::{EpochTopology, RelayDescriptor};
 const SESSION_HANDSHAKE_PROLOGUE: &[u8] = b"nym-blind-transport/v1/session-ik";
 const WAKE_REVERSE_HANDSHAKE_PROLOGUE: &[u8] = b"nym-blind-transport/v1/wake-reverse-ik";
 const SESSION_INBOUND_CHANNEL_CAP: usize = 512;
+/// How many calls and how many wake capsules a listener remembers, to answer each only once.
+const REMEMBERED_CALLS: usize = 1024;
 
 struct PendingDialHandshake {
     m2_tx: Option<oneshot::Sender<FixedWireFrame>>,
@@ -166,6 +170,14 @@ impl EndpointCore {
                 })
             })
             .collect()
+    }
+
+    /// Relays that know our blinded id. See [`MeetingPlaces`] for why other requests avoid them.
+    fn own_rendezvous(&self) -> HashSet<RelayId> {
+        self.demux
+            .lock()
+            .map(|d| d.registered_at.clone())
+            .unwrap_or_default()
     }
 
     /// Sort the rendezvous relays of a peer we want to call.
@@ -335,7 +347,8 @@ impl EndpointCore {
     }
 
     /// Open `count` distinct blind receive channels excluding `excluded_relays`, pinning
-    /// each path onto a distinct gateway slot in `GatewayPool`. A relay that is slow gets
+    /// each path onto a distinct gateway slot in `GatewayPool`. Relays where we are registered
+    /// come last, because they could tell whose channel it is. A relay that is slow gets
     /// company from a spare one, and the first of them to answer serves the path.
     async fn open_disjoint_rx_paths(
         self: &Arc<Self>,
@@ -343,9 +356,15 @@ impl EndpointCore {
         count: usize,
         excluded_relays: &HashSet<RelayId>,
     ) -> Result<Vec<OpenedRxPath>, TransportError> {
+        let own_rendezvous = self.own_rendezvous();
         let (chosen, mut spares) = {
             let mut rng = OsRng;
-            let chosen = topology.select_disjoint_relays(count, excluded_relays, &mut rng)?;
+            let chosen = topology.select_disjoint_relays_avoiding(
+                count,
+                excluded_relays,
+                &own_rendezvous,
+                &mut rng,
+            )?;
             let mut spares: Vec<RelayDescriptor> = topology
                 .relays()
                 .iter()
@@ -356,6 +375,8 @@ impl EndpointCore {
                 .cloned()
                 .collect();
             spares.shuffle(&mut rng);
+            // They are taken from the end.
+            spares.sort_by_key(|r| !own_rendezvous.contains(&r.relay_id));
             (chosen, spares)
         };
 
@@ -661,9 +682,8 @@ impl EndpointCore {
         }
         .encode()?;
 
-        // Supply 6 reply SURBs (still fits inside a single outbound Nym RegularPacket while
-        // providing ~9.6 KiB of reply capacity so a multi-capsule `PollWakeResponse` batch of up
-        // to `MAX_WAKE_POLL_BATCH = 8` IntroDescriptor capsules never starves when `surbs_per_frame = 1`).
+        // 6 reply SURBs still fit inside a single outbound Nym RegularPacket, and can carry the
+        // `MAX_WAKE_POLL_BYTES` of one response. What does not fit waits for the next poll.
         const POLL_WAKE_REPLY_SURBS: u16 = 6;
         self.gateway_pool
             .send_anonymous(&relay.address, encoded, POLL_WAKE_REPLY_SURBS)
@@ -726,6 +746,8 @@ impl EndpointCore {
                     let mut rng = OsRng;
                     candidates.shuffle(&mut rng);
                 }
+                let own_rendezvous = core.own_rendezvous();
+                candidates.sort_by_key(|r| own_rendezvous.contains(&r.relay_id));
                 // The peer may still have the other list, so relays in both come first.
                 if let Some(other) = topologies.grace() {
                     candidates.sort_by_key(|r| other.address_of(&r.relay_id).is_none());
@@ -1402,6 +1424,7 @@ impl BlindEndpoint {
             on_close_tokens: self.core.make_token_cleanup_callback(),
             path_opener,
             responder_m2_resend: None,
+            established: None,
             send_initial_ack: true,
         }))
     }
@@ -1484,6 +1507,7 @@ impl BlindEndpoint {
             on_close_tokens: self.core.make_token_cleanup_callback(),
             path_opener,
             responder_m2_resend: Some(rev_m2_frame),
+            established: None,
             send_initial_ack: false,
         }))
     }
@@ -1781,17 +1805,17 @@ struct ListenEpoch {
 }
 
 struct ListenerSharedState {
-    seen_sessions: HashMap<[u8; 16], Option<CachedIntroAccept>>,
-    seen_wake_capsules: HashSet<[u8; 16]>,
-    seen_wake_sessions: HashSet<[u8; 16]>,
+    seen_sessions: Recent<Option<CachedIntroAccept>>,
+    seen_wake_capsules: Recent<()>,
+    seen_wake_sessions: Recent<()>,
 }
 
 impl ListenerSharedState {
     fn new() -> Self {
         Self {
-            seen_sessions: HashMap::new(),
-            seen_wake_capsules: HashSet::new(),
-            seen_wake_sessions: HashSet::new(),
+            seen_sessions: Recent::new(REMEMBERED_CALLS),
+            seen_wake_capsules: Recent::new(REMEMBERED_CALLS),
+            seen_wake_sessions: Recent::new(REMEMBERED_CALLS),
         }
     }
 }
@@ -1944,7 +1968,7 @@ fn spawn_listener_accept_loop(
                         let Ok(mut state) = shared.lock() else {
                             continue;
                         };
-                        if state.seen_wake_sessions.contains(&intro.session_id) {
+                        if state.seen_wake_sessions.get(&intro.session_id).is_some() {
                             continue;
                         }
                         if let Some(entry) = state.seen_sessions.get(&intro.session_id) {
@@ -1957,9 +1981,6 @@ fn spawn_listener_accept_loop(
                                 None => continue,
                             }
                         } else {
-                            if state.seen_sessions.len() >= 256 {
-                                state.seen_sessions.clear();
-                            }
                             state.seen_sessions.insert(intro.session_id, None);
                             None
                         }
@@ -2092,6 +2113,7 @@ fn spawn_listener_accept_loop(
                             );
                         }
 
+                        let (established_tx, established_rx) = oneshot::channel();
                         let stream = spawn_session(SessionSpawnParams {
                             local_peer_id: hs_core.identity.peer_id(),
                             remote_peer_id: intro.initiator_peer_id,
@@ -2108,10 +2130,15 @@ fn spawn_listener_accept_loop(
                             on_close_tokens: hs_core.make_token_cleanup_callback(),
                             path_opener,
                             responder_m2_resend: Some(m2_frame),
+                            established: Some(established_tx),
                             send_initial_ack: false,
                         });
 
-                        let _ = hs_accept_tx.send(stream).await;
+                        // A call can be recorded and repeated, but only the real caller can
+                        // answer. Without an answer the session ends by itself.
+                        if established_rx.await.is_ok() {
+                            let _ = hs_accept_tx.send(stream).await;
+                        }
                     });
 
                     // Periodically restock OpenIntro SURBs across k=3 HRW relays in the background
@@ -2127,6 +2154,18 @@ fn spawn_listener_accept_loop(
     })
 }
 
+/// How often a listener asks the same relay in a row, whatever that answers.
+const MAX_WAKE_POLL_ROUNDS: usize = 8;
+
+/// Whether a relay that sent these capsules may have held back another one.
+fn more_may_wait(capsules: &[WakeCapsule]) -> bool {
+    let bytes: usize = capsules
+        .iter()
+        .map(|capsule| capsule.encode_bounded().map_or(0, |bytes| bytes.len()))
+        .sum();
+    capsules.len() >= MAX_WAKE_POLL_BATCH || bytes + MAX_WAKE_CAPSULE_SIZE > MAX_WAKE_POLL_BYTES
+}
+
 /// Poll ALL `k` deterministic HRW rendezvous nodes concurrently for queued `WakeCapsule`s,
 /// strictly deduplicate identical capsules fetched across multiple nodes by
 /// `capsule_id` and `session_id`, and spawn one reverse live handshake per unique wake.
@@ -2139,36 +2178,45 @@ async fn poll_and_spawn_wake_sessions(
         return;
     };
     let mut join_set = tokio::task::JoinSet::new();
+    let poll = |join_set: &mut tokio::task::JoinSet<_>,
+                topology: EpochTopology,
+                relay: RelayDescriptor,
+                round: usize| {
+        let c = Arc::clone(core);
+        join_set.spawn(async move {
+            let bkp = c
+                .identity
+                .derive_blinded(topology.epoch_id(), &topology.epoch_seed())
+                .ok()?;
+            let capsules = c
+                .poll_wake_capsules_at(&topology, &relay, &bkp)
+                .await
+                .ok()?;
+            Some((capsules, topology, relay, round))
+        });
+    };
     for listen_epoch in &listen_epochs {
-        let epoch_id = listen_epoch.topology.epoch_id();
-        let epoch_seed = listen_epoch.topology.epoch_seed();
         for relay in &listen_epoch.rendezvous {
-            let relay = relay.clone();
             let topology = listen_epoch.topology.clone();
-            let c = Arc::clone(core);
-            join_set.spawn(async move {
-                let bkp = c.identity.derive_blinded(epoch_id, &epoch_seed).ok()?;
-                c.poll_wake_capsules_at(&topology, &relay, &bkp).await.ok()
-            });
+            poll(&mut join_set, topology, relay.clone(), 1);
         }
     }
 
     while let Some(joined) = join_set.join_next().await {
-        let Ok(Some(capsules)) = joined else {
+        let Ok(Some((capsules, topology, relay, round))) = joined else {
             continue;
         };
+        if round < MAX_WAKE_POLL_ROUNDS && more_may_wait(&capsules) {
+            poll(&mut join_set, topology, relay, round + 1);
+        }
         for capsule in capsules {
             // Deduplicate identical capsules replicated across all k=3 HRW relays!
             {
                 let Ok(mut state) = shared.lock() else {
                     continue;
                 };
-                if !state.seen_wake_capsules.insert(capsule.capsule_id) {
+                if !state.seen_wake_capsules.insert(capsule.capsule_id, ()) {
                     continue;
-                }
-                if state.seen_wake_capsules.len() > 1024 {
-                    state.seen_wake_capsules.clear();
-                    state.seen_wake_capsules.insert(capsule.capsule_id);
                 }
             }
 
@@ -2180,12 +2228,8 @@ async fn poll_and_spawn_wake_sessions(
                 let Ok(mut state) = shared.lock() else {
                     continue;
                 };
-                if !state.seen_wake_sessions.insert(intro.session_id) {
+                if !state.seen_wake_sessions.insert(intro.session_id, ()) {
                     continue;
-                }
-                if state.seen_wake_sessions.len() > 1024 {
-                    state.seen_wake_sessions.clear();
-                    state.seen_wake_sessions.insert(intro.session_id);
                 }
             }
 
@@ -2308,6 +2352,7 @@ async fn complete_reverse_wake_handshake(
         on_close_tokens: core.make_token_cleanup_callback(),
         path_opener,
         responder_m2_resend: None,
+        established: None,
         send_initial_ack: true,
     }))
 }

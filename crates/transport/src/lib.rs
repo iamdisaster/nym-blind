@@ -21,6 +21,7 @@ pub mod endpoint;
 mod epochs;
 pub mod error;
 pub mod manifest;
+mod recent;
 pub mod session;
 pub mod topology;
 pub mod unsigned;

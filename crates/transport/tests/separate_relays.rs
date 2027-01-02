@@ -171,6 +171,28 @@ async fn a_call_avoids_the_relays_of_the_caller() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn channels_avoid_the_relays_of_their_owner() {
+    let cluster = Cluster::new().await;
+    let (caller, callee, _) = cluster.pair(1);
+    let own = cluster.meets_at(&caller.peer_id());
+    let callee_id = callee.peer_id();
+    let caller = cluster.endpoint(caller, false).await;
+    let callee = cluster.endpoint(callee, false).await;
+    let _caller_listens = listen(&caller).await;
+    let _callee_listens = listen(&callee).await;
+    // With 5 relays and 3 of its own, there are just enough others for the two paths.
+    for _ in 0..4 {
+        let stream = timeout(PATIENCE, caller.dial(callee_id))
+            .await
+            .expect("dial takes too long")
+            .expect("dial");
+        let receives_at: BTreeSet<RelayId> = stream.rx_relays().into_iter().collect();
+        assert_eq!(receives_at.len(), 2);
+        assert!(receives_at.is_disjoint(&own));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_call_to_an_offline_peer_avoids_them_too() {
     for wake in [false, true] {
         let cluster = Cluster::new().await;

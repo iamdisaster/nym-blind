@@ -184,9 +184,12 @@ All paths open in parallel. If a chosen relay does not answer, another unused re
 `accept` returns the next connected stream. For every introduction the listener:
 
 1. Opens the Noise IK message and checks that the caller owns the `PeerId` it claims.
-2. Ignores repeats of the same session id. If the caller repeats the message because the answer was lost, it gets the same answer again.
+2. Ignores repeats of the same session id. If the caller repeats the message because the answer was lost, it gets the same answer again. The last 1024 calls are remembered.
 3. Opens its own receive paths on relays that the caller does not use to receive.
 4. Answers over all of the caller's paths.
+5. Waits for the first encrypted frame of the caller. Only then does `accept` return the stream.
+
+Step 5 is there because a relay can record an introduction and deliver it again later, for example after the listener restarted. Only the real caller can go on from there. Without a frame, the session ends after `peer_silence_timeout` and the application never sees it.
 
 The caller's identity is available as `stream.remote_peer_id()`. The listener accepts every caller; deciding whom to serve is up to the application. The ALPN tag and the traffic profile come from the caller. The profile is used as requested, and the ALPN tag is not checked.
 
@@ -198,7 +201,7 @@ Use one listener per endpoint at a time. A new call to `listen` takes over incom
 
 `dial(peer_id)` uses the default traffic profile. `dial_with_profile(peer_id, profile, alpn)` sets it explicitly.
 
-1. Open receive paths.
+1. Open receive paths, if possible on relays where the caller is not registered itself.
 2. Compute the peer's rendezvous relays.
 3. Send the introduction to one of them, then to the next, until the peer answers. Relays where the caller is not registered itself come first.
 4. Check that the answer comes from the expected `PeerId` and that the two directions do not overlap.
@@ -219,7 +222,7 @@ On the real network, dialing takes several seconds or more, because each step cr
 With `enable_wake_capsule_fallback` (on by default), dialing an offline peer leaves a sealed message for it:
 
 1. The caller deposits a `WakeCapsule` on all [separate](#dialing) rendezvous relays, or on the shared ones if that fails, and keeps its receive paths open.
-2. When the peer starts listening, it polls its rendezvous relays: first after about 2 seconds, then every `wake_poll_interval` (30 s).
+2. When the peer starts listening, it polls its rendezvous relays: first after about 2 seconds, then every `wake_poll_interval` (30 s). If an answer was full, it asks that relay again at once, up to 8 times in a row.
 3. It opens the capsule and connects **back** to the caller.
 4. The caller's `dial` returns the stream as if the peer had been online.
 
@@ -318,7 +321,7 @@ A peer notices a lost channel when it waits for data, or at the latest when it n
 
 The offer for a new path travels to the peer over the other direction. If both directions are down at once, for example because all relays were restarted, the session cannot be repaired. It then **ends with an error** instead of waiting forever:
 
-- The wait starts when the peer owes an answer: data is not acknowledged, a path offer or a [keepalive](#keepalive) is not answered, or no receive path works.
+- The wait starts when the peer owes an answer: the answer to its call is not confirmed, data is not acknowledged, a path offer or a [keepalive](#keepalive) is not answered, or no receive path works.
 - Any frame from the peer starts it again, even a bare acknowledgement. A slow peer, or one that does not read, is not cut off.
 - After `peer_silence_timeout` (180 s) without any frame, reads, writes and `flush` return `BrokenPipe`. Data that had already arrived can still be read.
 - An idle session has no such wait and stays open.

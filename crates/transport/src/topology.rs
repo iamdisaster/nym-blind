@@ -215,6 +215,19 @@ impl EpochTopology {
         excluded: &HashSet<RelayId>,
         rng: &mut R,
     ) -> Result<Vec<RelayDescriptor>, TransportError> {
+        self.select_disjoint_relays_avoiding(count, excluded, &HashSet::new(), rng)
+    }
+
+    /// Like [`Self::select_disjoint_relays`], but takes relays from `avoid` only when there are
+    /// not enough others.
+    pub(crate) fn select_disjoint_relays_avoiding<R: Rng + ?Sized>(
+        &self,
+        count: usize,
+        excluded: &HashSet<RelayId>,
+        avoid: &HashSet<RelayId>,
+        rng: &mut R,
+    ) -> Result<Vec<RelayDescriptor>, TransportError> {
+        let last = |relay: &RelayDescriptor| avoid.contains(&relay.relay_id);
         let mut candidates: Vec<RelayDescriptor> = self
             .relays
             .iter()
@@ -230,6 +243,7 @@ impl EpochTopology {
                 });
             }
             candidates.shuffle(rng);
+            candidates.sort_by_key(last);
             candidates.truncate(count);
             return Ok(candidates);
         }
@@ -238,12 +252,14 @@ impl EpochTopology {
         // whenever possible before falling back.
         if !candidates.is_empty() {
             candidates.shuffle(rng);
+            candidates.sort_by_key(last);
             candidates.truncate(count.min(candidates.len()));
             return Ok(candidates);
         }
 
         let mut fallback = self.relays.clone();
         fallback.shuffle(rng);
+        fallback.sort_by_key(last);
         fallback.truncate(count.min(fallback.len()));
         Ok(fallback)
     }
