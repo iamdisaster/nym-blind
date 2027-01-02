@@ -10,6 +10,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+mod connection;
 pub mod error;
 pub mod loopback;
 pub mod nym;

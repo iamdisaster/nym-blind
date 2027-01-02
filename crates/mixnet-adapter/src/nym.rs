@@ -41,22 +41,20 @@ use std::time::Duration;
 use async_trait::async_trait;
 use core_crypto::RelayId;
 use nym_sdk::mixnet::{
-    AnonymousSenderTag, EmptyReplyStorage, Ephemeral, InputMessage, MixnetClient as NymClient,
-    MixnetClientBuilder, MixnetClientSender, MixnetClientStorage, MixnetMessageSender, Recipient,
+    AnonymousSenderTag, InputMessage, MixnetMessageSender, Recipient, ReconstructedMessage,
     TransmissionLane,
 };
 use nym_sdk::DebugConfig;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
+use crate::connection::{Connector, Outlet};
 use crate::error::MixnetError;
 use crate::traits::{BlindRelayEndpoint, MixnetBackend, MixnetClient};
 use crate::types::{BlindInboundPacket, GatewayId, MixnetAddress, ReplySurb};
 
 const INBOX_CAPACITY: usize = 512;
 const MAX_LOGICAL_SURBS_PER_PACKET: u16 = 256;
-const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
-const CONNECT_MAX_ATTEMPTS: usize = 3;
 
 /// Reserved physical reply SURBs kept on blind relays for `nym-client-core`'s
 /// built-in `ReceiverReplyController` automatic `AdditionalSurbsRequest` loop.
@@ -85,8 +83,8 @@ pub enum NymMixnetMode {
     /// and `acknowledgements` settings — preserving the exact official Nym mixnet
     /// anonymity profile.
     ///
-    /// Blind relays apply only the RAM-only `RelayEphemeralStorage` / `reply_surbs`
-    /// threshold wiring required so `EmptyReplyStorage` does not stall anonymous replies.
+    /// Blind relays apply only the `reply_surbs` threshold wiring, without which the stock
+    /// SURB reserve would stall anonymous replies.
     #[default]
     NymDefault,
     /// Local multi-process development & fast testing mode (`nym-development`):
@@ -132,11 +130,11 @@ impl FromStr for NymMixnetMode {
 /// - [`NymMixnetMode::NymDefault`]: preserves 100% stock `DebugConfig::default()` across
 ///   all traffic, Poisson distribution, cover traffic, topology, and acknowledgement
 ///   parameters, setting only the RAM-only blind relay `reply_surbs` thresholds when
-///   `is_relay == true` so `EmptyReplyStorage` does not stall replies.
+///   `is_relay == true` so the stock reserve does not stall replies.
 /// - [`NymMixnetMode::NymDevelopment`]: applies local development/testing tuning
 ///   (`disable_main_poisson_packet_distribution = true`, 2s loop cover traffic, `>= 90`
 ///   node/gateway performance filter, `ack_wait_addition = 2.5s`, `forget_me = true`).
-fn build_nym_debug_config(mode: NymMixnetMode, is_relay: bool) -> DebugConfig {
+pub(crate) fn build_nym_debug_config(mode: NymMixnetMode, is_relay: bool) -> DebugConfig {
     let mut debug_cfg = DebugConfig::default();
 
     if mode == NymMixnetMode::NymDevelopment {
@@ -157,65 +155,6 @@ fn build_nym_debug_config(mode: NymMixnetMode, is_relay: bool) -> DebugConfig {
     }
 
     debug_cfg
-}
-
-/// In-memory ephemeral Nym storage that configures `EmptyReplyStorage::min_surb_threshold`
-/// to [`RELAY_MIN_SURB_THRESHOLD`] (`4`) instead of `nym-sdk`'s hardcoded `20`.
-///
-/// `nym-sdk`'s `Ephemeral::default()` uses `EmptyReplyStorage::default()` (`min = 20`),
-/// which ignores `DebugConfig::reply_surbs.minimum_reply_surb_storage_threshold`. Setting
-/// `min = 4` allows compact control ACKs to be sent immediately while reserving 4 SURBs for
-/// `ReceiverReplyController`'s automatic `AdditionalSurbsRequest` loop.
-#[derive(Clone)]
-struct RelayEphemeralStorage {
-    inner: Ephemeral,
-    reply_store: EmptyReplyStorage,
-}
-
-impl RelayEphemeralStorage {
-    fn new(min_surb_threshold: usize, max_surb_threshold: usize) -> Self {
-        Self {
-            inner: Ephemeral::default(),
-            reply_store: EmptyReplyStorage {
-                min_surb_threshold,
-                max_surb_threshold,
-            },
-        }
-    }
-}
-
-impl MixnetClientStorage for RelayEphemeralStorage {
-    type KeyStore = <Ephemeral as MixnetClientStorage>::KeyStore;
-    type ReplyStore = EmptyReplyStorage;
-    type CredentialStore = <Ephemeral as MixnetClientStorage>::CredentialStore;
-    type GatewaysDetailsStore = <Ephemeral as MixnetClientStorage>::GatewaysDetailsStore;
-
-    fn into_runtime_stores(
-        self,
-    ) -> (
-        Self::ReplyStore,
-        Self::CredentialStore,
-        Self::GatewaysDetailsStore,
-    ) {
-        let (_, cred, gw) = self.inner.into_runtime_stores();
-        (self.reply_store, cred, gw)
-    }
-
-    fn key_store(&self) -> &Self::KeyStore {
-        self.inner.key_store()
-    }
-
-    fn reply_store(&self) -> &Self::ReplyStore {
-        &self.reply_store
-    }
-
-    fn credential_store(&self) -> &Self::CredentialStore {
-        self.inner.credential_store()
-    }
-
-    fn gateway_details_store(&self) -> &Self::GatewaysDetailsStore {
-        self.inner.gateway_details_store()
-    }
 }
 
 /// Tuning parameters for the live [`NymSdkBackend`].
@@ -284,112 +223,17 @@ impl NymSdkBackend {
     pub fn config(&self) -> &NymSdkBackendConfig {
         &self.config
     }
-
-    async fn connect_ephemeral(&self, is_relay: bool) -> Result<NymClient, MixnetError> {
-        let mut last_err = MixnetError::Backend("failed connecting to Nym mixnet".to_string());
-        let mixnet_mode = self.config.mixnet_mode;
-
-        for attempt in 1..=CONNECT_MAX_ATTEMPTS {
-            let fut = async {
-                let debug_cfg = build_nym_debug_config(mixnet_mode, is_relay);
-                if is_relay {
-                    if let Some(dir) = self.config.relay_storage_dir.clone() {
-                        self.connect_persistent_relay(dir, debug_cfg).await
-                    } else {
-                        let storage = RelayEphemeralStorage::new(
-                            RELAY_MIN_SURB_THRESHOLD,
-                            RELAY_MAX_SURB_THRESHOLD,
-                        );
-                        let mut builder =
-                            MixnetClientBuilder::new_with_storage(storage).debug_config(debug_cfg);
-                        if let Some(ref gw) = self.config.preferred_gateway_identity {
-                            builder = builder.request_gateway(gw.clone());
-                        }
-                        let disconnected = builder.build().map_err(|e| {
-                            MixnetError::Backend(format!("failed building nym relay client: {e}"))
-                        })?;
-                        disconnected.connect_to_mixnet().await.map_err(|e| {
-                            MixnetError::Backend(format!(
-                                "failed connecting relay to Nym mixnet: {e}"
-                            ))
-                        })
-                    }
-                } else {
-                    let mut builder = MixnetClientBuilder::new_ephemeral().debug_config(debug_cfg);
-                    if let Some(ref gw) = self.config.preferred_gateway_identity {
-                        builder = builder.request_gateway(gw.clone());
-                    }
-                    let disconnected = builder.build().map_err(|e| {
-                        MixnetError::Backend(format!("failed building nym client: {e}"))
-                    })?;
-                    disconnected.connect_to_mixnet().await.map_err(|e| {
-                        MixnetError::Backend(format!("failed connecting to Nym mixnet: {e}"))
-                    })
-                }
-            };
-
-            match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, fut).await {
-                Ok(Ok(client)) => return Ok(client),
-                Ok(Err(err)) => {
-                    warn!(attempt, error = %err, "nym-sdk connect attempt failed; retrying");
-                    last_err = err;
-                }
-                Err(_) => {
-                    warn!(
-                        attempt,
-                        timeout_secs = CONNECT_ATTEMPT_TIMEOUT.as_secs(),
-                        "nym-sdk gateway connect timed out; retrying with fresh gateway"
-                    );
-                    last_err = MixnetError::Backend(format!(
-                        "timed out connecting to Nym gateway after {}s",
-                        CONNECT_ATTEMPT_TIMEOUT.as_secs()
-                    ));
-                }
-            }
-        }
-
-        Err(last_err)
-    }
-
-    async fn connect_persistent_relay(
-        &self,
-        dir: PathBuf,
-        debug_cfg: DebugConfig,
-    ) -> Result<NymClient, MixnetError> {
-        crate::relay_storage::check_or_prepare_gateway_persistence(
-            &dir,
-            self.config.preferred_gateway_identity.as_deref(),
-            self.config.rotate_relay_gateway,
-            true,
-        )
-        .map_err(MixnetError::Backend)?;
-        let storage = crate::relay_storage::RelayPersistentStorage::open(&dir)
-            .await
-            .map_err(MixnetError::Backend)?;
-        let mut builder = MixnetClientBuilder::new_with_storage(storage).debug_config(debug_cfg);
-        if let Some(ref gw) = self.config.preferred_gateway_identity {
-            builder = builder.request_gateway(gw.clone());
-        }
-        let disconnected = builder.build().map_err(|e| {
-            MixnetError::Backend(format!("failed building persistent nym relay client: {e}"))
-        })?;
-        disconnected.connect_to_mixnet().await.map_err(|e| {
-            MixnetError::Backend(format!(
-                "failed connecting persistent relay to Nym mixnet: {e}"
-            ))
-        })
-    }
 }
 
 struct NymMixnetClient {
     gateway_id: GatewayId,
-    sender: MixnetClientSender,
+    outlet: Outlet,
     surbs_per_frame: u16,
     extra_surb_headroom: u16,
     /// Relays whose per-`AnonymousSenderTag` SURB pool has already been seeded with
     /// [`RELAY_INITIAL_SURB_RESERVE`] so subsequent compact control messages avoid
     /// multi-fragment SURB bloat.
-    seeded_relays: StdMutex<HashSet<MixnetAddress>>,
+    seeded_relays: Arc<StdMutex<HashSet<MixnetAddress>>>,
     inbox_rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     shutdown_tx: AsyncMutex<Option<oneshot::Sender<()>>>,
     closed: AtomicBool,
@@ -473,7 +317,8 @@ impl MixnetClient for NymMixnetClient {
                 .saturating_add(reserve)
         };
 
-        self.sender
+        self.outlet
+            .sender()?
             .send(outbound_message(target, framed, physical_surbs))
             .await
             .map_err(|e| MixnetError::Backend(format!("nym send_message failed: {e}")))?;
@@ -503,7 +348,7 @@ impl MixnetClient for NymMixnetClient {
 
 struct NymBlindRelayEndpoint {
     relay_address: MixnetAddress,
-    sender: MixnetClientSender,
+    outlet: Outlet,
     inbox_rx: AsyncMutex<mpsc::Receiver<BlindInboundPacket>>,
     _shutdown_tx: oneshot::Sender<()>,
 }
@@ -529,7 +374,8 @@ impl BlindRelayEndpoint for NymBlindRelayEndpoint {
 
     async fn reply_with_surb(&self, surb: ReplySurb, payload: Vec<u8>) -> Result<(), MixnetError> {
         let tag = AnonymousSenderTag::from(surb.nym_tag());
-        self.sender
+        self.outlet
+            .sender()?
             .send_reply(tag, payload)
             .await
             .map_err(|e| MixnetError::Backend(format!("nym send_reply failed: {e}")))
@@ -542,8 +388,7 @@ impl MixnetBackend for NymSdkBackend {
         &self,
         gateway_hint: Option<GatewayId>,
     ) -> Result<Arc<dyn MixnetClient>, MixnetError> {
-        let mut client = self.connect_ephemeral(false).await?;
-        let sender = client.split_sender();
+        let connection = Connector::new(self.config.clone(), false).connect().await?;
         let gateway_id = gateway_hint.unwrap_or_else(|| {
             GatewayId::new(self.next_gateway_id.fetch_add(1, Ordering::Relaxed))
         });
@@ -555,36 +400,30 @@ impl MixnetBackend for NymSdkBackend {
         );
 
         let (inbox_tx, inbox_rx) = mpsc::channel(INBOX_CAPACITY);
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let outlet = connection.outlet();
+        let seeded_relays = Arc::new(StdMutex::new(HashSet::new()));
+        let seeded = Arc::clone(&seeded_relays);
 
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        break;
-                    }
-                    batch = client.wait_for_messages() => {
-                        let Some(messages) = batch else {
-                            break;
-                        };
-                        for reconstructed in messages {
-                            if inbox_tx.send(reconstructed.message).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
+        tokio::spawn(connection.serve(
+            outlet.clone(),
+            inbox_tx,
+            shutdown_rx,
+            |received| Some(received.message),
+            // SURBs were lost on the way, so every relay gets the larger first reserve again.
+            move || {
+                if let Ok(mut relays) = seeded.lock() {
+                    relays.clear();
                 }
-            }
-            debug!(%gateway_id, "disconnecting ephemeral nym-sdk client");
-            client.disconnect().await;
-        });
+            },
+        ));
 
         Ok(Arc::new(NymMixnetClient {
             gateway_id,
-            sender,
+            outlet,
             surbs_per_frame: self.config.surbs_per_frame,
             extra_surb_headroom: self.config.extra_surb_headroom,
-            seeded_relays: StdMutex::new(HashSet::new()),
+            seeded_relays,
             inbox_rx: AsyncMutex::new(inbox_rx),
             shutdown_tx: AsyncMutex::new(Some(shutdown_tx)),
             closed: AtomicBool::new(false),
@@ -595,9 +434,8 @@ impl MixnetBackend for NymSdkBackend {
         &self,
         relay_id: RelayId,
     ) -> Result<Arc<dyn BlindRelayEndpoint>, MixnetError> {
-        let mut client = self.connect_ephemeral(true).await?;
-        let relay_address = MixnetAddress::new(client.nym_address().to_string());
-        let sender = client.split_sender();
+        let connection = Connector::new(self.config.clone(), true).connect().await?;
+        let relay_address = MixnetAddress::new(connection.client.nym_address().to_string());
 
         info!(
             %relay_id,
@@ -606,65 +444,44 @@ impl MixnetBackend for NymSdkBackend {
         );
 
         let (inbox_tx, inbox_rx) = mpsc::channel(INBOX_CAPACITY);
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let outlet = connection.outlet();
+        let serving = outlet.clone();
 
         tokio::spawn(async move {
             let mut surb_seq: u32 = 0;
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        break;
-                    }
-                    batch = client.wait_for_messages() => {
-                        let Some(messages) = batch else {
-                            break;
-                        };
-                        for reconstructed in messages {
-                            if reconstructed.message.len() < 2 {
-                                continue;
-                            }
-                            let logical_count = u16::from_be_bytes([
-                                reconstructed.message[0],
-                                reconstructed.message[1],
-                            ])
-                            .min(MAX_LOGICAL_SURBS_PER_PACKET);
-                            let payload = reconstructed.message[2..].to_vec();
-
-                            let mut reply_surbs = Vec::new();
-                            if let Some(tag) = reconstructed.sender_tag {
-                                let tag_bytes = tag.to_bytes();
-                                reply_surbs.reserve(usize::from(logical_count));
-                                for _ in 0..logical_count {
-                                    surb_seq = surb_seq.wrapping_add(1);
-                                    reply_surbs.push(ReplySurb::from_nym_tag(tag_bytes, surb_seq));
-                                }
-                            }
-
-                            if inbox_tx
-                                .send(BlindInboundPacket {
-                                    payload,
-                                    reply_surbs,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            warn!(%relay_id, "disconnecting nym-sdk blind relay endpoint");
-            client.disconnect().await;
+            let convert = |received| blind_packet(received, &mut surb_seq);
+            connection
+                .serve(serving, inbox_tx, shutdown_rx, convert, || {})
+                .await;
+            warn!(%relay_id, "disconnected nym-sdk blind relay endpoint");
         });
 
         Ok(Arc::new(NymBlindRelayEndpoint {
             relay_address,
-            sender,
+            outlet,
             inbox_rx: AsyncMutex::new(inbox_rx),
             _shutdown_tx: shutdown_tx,
         }))
     }
+}
+
+/// What a relay may see of a message: the payload, and one-time permissions to answer.
+fn blind_packet(received: ReconstructedMessage, surb_seq: &mut u32) -> Option<BlindInboundPacket> {
+    let (count, payload) = received.message.split_first_chunk::<2>()?;
+    let count = u16::from_be_bytes(*count).min(MAX_LOGICAL_SURBS_PER_PACKET);
+    let reply_surbs = received.sender_tag.map_or_else(Vec::new, |tag| {
+        (0..count)
+            .map(|_| {
+                *surb_seq = surb_seq.wrapping_add(1);
+                ReplySurb::from_nym_tag(tag.to_bytes(), *surb_seq)
+            })
+            .collect()
+    });
+    Some(BlindInboundPacket {
+        payload: payload.to_vec(),
+        reply_surbs,
+    })
 }
 
 #[cfg(test)]

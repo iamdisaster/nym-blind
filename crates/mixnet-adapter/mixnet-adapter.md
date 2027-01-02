@@ -88,6 +88,22 @@ Behavior:
 - Peer clients are always ephemeral: their Nym keys live in RAM and are new each time.
 - `preferred_gateway_identity` applies to every client of the backend. With a pool of two, both clients then use the same gateway, and the pool stops spreading traffic.
 - Each connection has a 512-message inbox.
+- A connection that is lost comes back by itself. See [Lost connections](#lost-connections).
+
+## Lost connections
+
+`nym-sdk` closes its client for good after 20 packets in a row that the gateway did not take. It happens when the network is gone for a while, or when the gateway gives the client no bandwidth. The adapter then connects a new client, with pauses that grow from 1 to 10 seconds.
+
+The new client has the same keys, the same gateway and the same reply SURBs as the old one, so its Nym address is the same. Open channels and sessions go on, and the transport sends again what was lost. All of this stays in memory.
+
+| Who | Comes back as |
+| --- | --- |
+| Peer | The same client. After 180 seconds without success it also tries as a new client, possibly at another gateway |
+| Relay | Always the same client, because its address is in the topology. It tries until it works |
+
+A connection can also die without an error, for example when a phone changes network. After 20 seconds in which nothing arrived, a client sends a small message to itself through the mixnet, and again every 20 seconds. If nothing has arrived after 90 seconds, the connection counts as lost. The limit is that long because these messages take longer on a slow line.
+
+While a connection is lost, sending through it returns `MixnetError::Backend`, and `recv` waits.
 
 ## Nym modes
 

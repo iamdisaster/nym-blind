@@ -14,14 +14,12 @@ use nym_client_core_gateways_storage::{
     RawRemoteGatewayDetails, RemoteGatewayDetails,
 };
 use nym_gateway_requests::shared_key::SharedSymmetricKey;
-use nym_sdk::mixnet::{
-    EmptyReplyStorage, EphemeralCredentialStorage, MixnetClientStorage, OnDiskKeys,
-};
+use nym_sdk::mixnet::{EphemeralCredentialStorage, MixnetClientStorage, OnDiskKeys};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
-use crate::nym::{RELAY_MAX_SURB_THRESHOLD, RELAY_MIN_SURB_THRESHOLD};
+use crate::connection::SharedReplies;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RelayGatewayStoreError {
@@ -329,7 +327,7 @@ impl GatewaysDetailsStore for FileGatewaysDetails {
 #[derive(Clone)]
 pub(crate) struct RelayPersistentStorage {
     key_store: OnDiskKeys,
-    reply_store: EmptyReplyStorage,
+    reply_store: SharedReplies,
     credential_store: EphemeralCredentialStorage,
     gateway_details_store: FileGatewaysDetails,
 }
@@ -388,10 +386,7 @@ impl RelayPersistentStorage {
                 .map_err(|err| format!("failed opening relay gateway store: {err}"))?;
         Ok(Self {
             key_store,
-            reply_store: EmptyReplyStorage {
-                min_surb_threshold: RELAY_MIN_SURB_THRESHOLD,
-                max_surb_threshold: RELAY_MAX_SURB_THRESHOLD,
-            },
+            reply_store: SharedReplies::for_relay(),
             credential_store: EphemeralCredentialStorage::default(),
             gateway_details_store,
         })
@@ -400,7 +395,7 @@ impl RelayPersistentStorage {
 
 impl MixnetClientStorage for RelayPersistentStorage {
     type KeyStore = OnDiskKeys;
-    type ReplyStore = EmptyReplyStorage;
+    type ReplyStore = SharedReplies;
     type CredentialStore = EphemeralCredentialStorage;
     type GatewaysDetailsStore = FileGatewaysDetails;
 
