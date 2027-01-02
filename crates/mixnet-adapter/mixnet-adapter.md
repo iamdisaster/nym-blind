@@ -132,6 +132,8 @@ One SURB pays for the relay's acknowledgement and the rest pay for frames. The l
 
 Every packet starts with the logical count as a 2-byte big-endian number. The relay endpoint reads it and creates that many `ReplySurb` handles, at most 256 per packet.
 
+The count is only what the peer claims. `nym-sdk` keeps an answer without a SURB in memory, so the relay endpoint compares with the SURBs that are really there. Once 64 answers more than that wait for one peer, `reply_with_surb` returns `SurbExhausted`.
+
 ## Gateway pool
 
 A peer can use several Nym clients at once, so that no single gateway sees all of its traffic. The default is one, because each client sends about 1.1 Mbit/s [all the time](../../nym-development_vs_nym_default.md#what-it-means-for-the-connection).
@@ -208,7 +210,8 @@ It loses, delays and reorders nothing, so it cannot tell you how the transport b
 | `InvalidGatewayIndex` | No client at that index |
 | `ChannelClosed` | The inbox is closed |
 | `Backend` | An error from `nym-sdk`, or an invalid mode name |
-| `SurbExhausted`, `SurbExpired`, `InvalidSurb` | Defined for backends; the two included here never return them |
+| `SurbExhausted` | Too many answers already wait for SURBs of this peer (Nym) |
+| `SurbExpired`, `InvalidSurb` | Defined for backends; the two included here never return them |
 
 ## Tests
 

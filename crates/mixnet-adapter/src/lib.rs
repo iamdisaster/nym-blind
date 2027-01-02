@@ -18,6 +18,7 @@ pub mod pool;
 mod relay_storage;
 pub mod traits;
 pub mod types;
+mod unsent;
 
 pub use error::MixnetError;
 pub use loopback::LoopbackMixnet;

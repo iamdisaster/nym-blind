@@ -35,7 +35,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -48,10 +48,11 @@ use nym_sdk::DebugConfig;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tracing::{info, warn};
 
-use crate::connection::{Connector, Outlet};
+use crate::connection::{Connector, Outlet, SharedReplies};
 use crate::error::MixnetError;
 use crate::traits::{BlindRelayEndpoint, MixnetBackend, MixnetClient};
 use crate::types::{BlindInboundPacket, GatewayId, MixnetAddress, ReplySurb};
+use crate::unsent::Unsent;
 
 const INBOX_CAPACITY: usize = 512;
 const MAX_LOGICAL_SURBS_PER_PACKET: u16 = 256;
@@ -351,6 +352,8 @@ impl MixnetClient for NymMixnetClient {
 struct NymBlindRelayEndpoint {
     relay_address: MixnetAddress,
     outlet: Outlet,
+    replies: SharedReplies,
+    unsent: StdMutex<Unsent>,
     inbox_rx: AsyncMutex<mpsc::Receiver<BlindInboundPacket>>,
     _shutdown_tx: oneshot::Sender<()>,
 }
@@ -376,8 +379,16 @@ impl BlindRelayEndpoint for NymBlindRelayEndpoint {
 
     async fn reply_with_surb(&self, surb: ReplySurb, payload: Vec<u8>) -> Result<(), MixnetError> {
         let tag = AnonymousSenderTag::from(surb.nym_tag());
-        self.outlet
-            .sender()?
+        let sender = self.outlet.sender()?;
+        let admitted = self
+            .unsent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(tag.to_bytes(), self.replies.usable(&tag));
+        if !admitted {
+            return Err(MixnetError::SurbExhausted);
+        }
+        sender
             .send_reply(tag, payload)
             .await
             .map_err(|e| MixnetError::Backend(format!("nym send_reply failed: {e}")))
@@ -449,6 +460,7 @@ impl MixnetBackend for NymSdkBackend {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let outlet = connection.outlet();
         let serving = outlet.clone();
+        let replies = connection.replies();
 
         tokio::spawn(async move {
             let mut surb_seq: u32 = 0;
@@ -462,6 +474,8 @@ impl MixnetBackend for NymSdkBackend {
         Ok(Arc::new(NymBlindRelayEndpoint {
             relay_address,
             outlet,
+            replies,
+            unsent: StdMutex::default(),
             inbox_rx: AsyncMutex::new(inbox_rx),
             _shutdown_tx: shutdown_tx,
         }))
@@ -469,6 +483,9 @@ impl MixnetBackend for NymSdkBackend {
 }
 
 /// What a relay may see of a message: the payload, and one-time permissions to answer.
+///
+/// The count is what the peer claims, because `nym-sdk` does not tell how many SURBs really came.
+/// [`Unsent`] keeps a wrong claim from costing memory.
 fn blind_packet(received: ReconstructedMessage, surb_seq: &mut u32) -> Option<BlindInboundPacket> {
     let (count, payload) = received.message.split_first_chunk::<2>()?;
     let count = u16::from_be_bytes(*count).min(MAX_LOGICAL_SURBS_PER_PACKET);

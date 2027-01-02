@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nym_sdk::mixnet::{
-    CombinedReplyStorage, EmptyReplyStorage, Ephemeral, InputMessage, MixnetClient as NymClient,
-    MixnetClientBuilder, MixnetClientSender, MixnetClientStorage, MixnetMessageSender,
-    ReconstructedMessage, ReplyStorageBackend, TransmissionLane,
+    AnonymousSenderTag, CombinedReplyStorage, EmptyReplyStorage, Ephemeral, InputMessage,
+    MixnetClient as NymClient, MixnetClientBuilder, MixnetClientSender, MixnetClientStorage,
+    MixnetMessageSender, ReconstructedMessage, ReplyStorageBackend, TransmissionLane,
 };
 use rand::Rng;
 use time::OffsetDateTime;
@@ -77,6 +77,15 @@ impl SharedReplies {
             stock.min_surb_threshold,
             stock.max_surb_threshold,
         ))
+    }
+
+    /// Reply SURBs of one peer that can carry an answer now. The client keeps the last
+    /// [`RELAY_MIN_SURB_THRESHOLD`] to ask for more.
+    pub(crate) fn usable(&self, tag: &AnonymousSenderTag) -> usize {
+        let surbs = self.0.surbs_storage_ref();
+        surbs
+            .available_surbs(tag)
+            .saturating_sub(surbs.min_surb_threshold())
     }
 }
 
@@ -364,6 +373,15 @@ impl Heard {
 }
 
 impl Connection {
+    /// The SURBs that this client shares. They stay the same as long as its identity does, for
+    /// a relay forever.
+    pub(crate) fn replies(&self) -> SharedReplies {
+        match &self.identity {
+            Identity::Memory(storage) => storage.reply_store().clone(),
+            Identity::Disk(storage) => storage.reply_store().clone(),
+        }
+    }
+
     pub(crate) fn outlet(&self) -> Outlet {
         Outlet(Arc::new(Mutex::new(Some(self.client.split_sender()))))
     }

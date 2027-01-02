@@ -272,6 +272,7 @@ Relays built before this renewal was added (January 2027) drop every channel aft
 - Proof of work starts at 8 bits. When more than half of the room is in use, it rises gradually to 20 bits.
 - A solution works once. Used solutions are remembered while their time window is valid.
 - Every table has a fixed maximum size.
+- A peer that claims more SURBs than it gave cannot fill the memory: few answers may [wait for SURBs](../mixnet-adapter/mixnet-adapter.md#surb-accounting). Further ones are dropped.
 
 ## Limits and defaults
 
