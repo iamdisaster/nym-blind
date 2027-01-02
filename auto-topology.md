@@ -79,16 +79,16 @@ Your node can help with one more small program, `blind_relay`. It passes encrypt
 
 What you need:
 
-- a bonded Nym node that meets the [conditions above](#how-it-works),
+- a bonded Nym node that meets the [conditions above](#how-it-works). It can be a mixnode, an entry gateway or an exit gateway,
 - about 1.1 Mbit/s of upload all the time, which is about 12 GB a day, plus the traffic that it passes on,
 - no open port and no private key of your node. The relay connects to Nym like any other client, and it can also run on a different machine.
 
-**1. Build the relay:**
+**1. Build the relay**, and the `nym-blind` command to check it later:
 
 ```bash
 git clone https://github.com/iamdisaster/nym-blind.git
 cd nym-blind
-cargo build --release -p relay
+cargo build --release -p relay -p nym-blind-cli
 ```
 
 **2. Start it** with the identity key of your node, as the Nym explorer shows it:
@@ -96,7 +96,7 @@ cargo build --release -p relay
 ```bash
 ./target/release/blind_relay \
   --nym-node <identity key of your Nym node> \
-  --storage-dir /var/lib/blind-relay
+  --storage-dir ~/blind-relay
 ```
 
 It prints a line like this:
@@ -111,11 +111,41 @@ It prints a line like this:
 details = "Run by Anna. nym-blind:<next epoch>=<nym address>"
 ```
 
-**4. Restart the Nym node**, and keep the relay running, for example as a system service.
+**4. Restart the Nym node.** It reads the description only when it starts.
 
-You do this only once. The relay follows the epochs by itself, and the line stays valid as long as the address is the same.
+**5. Keep the relay running.** As a system service, it also starts again after a reboot. Stop the relay from step 2 with Ctrl-C and create `/etc/systemd/system/blind-relay.service`:
 
-**Is it used?** Run `nym-blind discover-topology`. Your relay takes part if its address is in the list. Otherwise the summary gives the reason:
+```ini
+[Unit]
+Description=Blind relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=<your user>
+ExecStart=/home/<your user>/nym-blind/target/release/blind_relay \
+  --nym-node <identity key of your Nym node> \
+  --storage-dir /home/<your user>/blind-relay
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The folder must be the one from step 2, because it holds the address. If you work as root, both paths begin with `/root` instead. Then start the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now blind-relay
+journalctl -u blind-relay
+```
+
+The last command shows what the relay prints. `READY` means that it works, and `Address` must be the one in your description.
+
+You do all this only once. The relay follows the epochs by itself, and the line stays valid as long as the address is the same.
+
+**Is it used?** Run `./target/release/nym-blind discover-topology` in the `nym-blind` folder. Your relay takes part if its address is in the list. Otherwise the summary gives the reason:
 
 | The summary says | Meaning |
 | --- | --- |

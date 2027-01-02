@@ -81,7 +81,7 @@ A real relay needs an address that stays the same:
 ```bash
 ./target/release/blind_relay \
   --identity persistent \
-  --storage-dir /var/lib/blind-relay \
+  --storage-dir ~/blind-relay \
   --topology topology.json \
   --trust-authority <authority 1> \
   --trust-authority <authority 2> \
@@ -117,7 +117,7 @@ If you run a Nym node, peers can find your relay without a topology file, throug
 ```bash
 ./target/release/blind_relay \
   --nym-node <identity key of your Nym node> \
-  --storage-dir /var/lib/blind-relay
+  --storage-dir ~/blind-relay
 ```
 
 The relay then prints one more line:
@@ -129,7 +129,7 @@ The relay then prints one more line:
 1. Add this line to `details` in the description of your Nym node, `~/.nym/nym-nodes/<node id>/data/description.toml`. Other text may stand before and after it.
 2. Restart the Nym node.
 
-That is all. The line counts from the next epoch on and stays valid. After a restart, the relay prints it with a later epoch, but the first one is still right as long as the address is the same.
+That is all. To keep the relay running, see the [system service](../../auto-topology.md#for-operators-of-a-nym-node). The line counts from the next epoch on and stays valid. After a restart, the relay prints it with a later epoch, but the first one is still right as long as the address is the same.
 
 With `--nym-node`, the relay:
 
