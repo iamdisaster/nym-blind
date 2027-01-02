@@ -13,7 +13,8 @@
 //!   excess `OPEN` frames receive an immediate `RST` without disturbing existing streams.
 //! - Explicit per-stream credit flow control ([`INITIAL_STREAM_WINDOW`] = `64 KiB` initial window,
 //!   [`WINDOW_UPDATE_THRESHOLD`] = `16 KiB` `WINDOW_UPDATE` threshold) prevents a slow consumer
-//!   on one stream from starving sibling streams or exhausting memory.
+//!   on one stream from starving sibling streams or exhausting memory. The reader never waits
+//!   for an application: a peer that sends more than its credit loses that stream (`RST`).
 //! - Full TCP-style independent half-close (`FIN` <-> `AsyncWriteExt::shutdown`) and graceful
 //!   session teardown (`GOAWAY`).
 
@@ -21,12 +22,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Notify};
@@ -46,9 +47,6 @@ pub const WINDOW_UPDATE_THRESHOLD: u32 = 16 * 1024;
 
 /// Maximum buffered frames queued for the shared underlying transport writer.
 const OUTBOUND_QUEUE_CAP: usize = 64;
-
-/// Bounded per-stream inbound chunk queue capacity.
-const INBOUND_STREAM_QUEUE_CAP: usize = 16;
 
 /// Bounded accept queue for incoming logical streams.
 const ACCEPT_QUEUE_CAP: usize = 32;
@@ -149,11 +147,132 @@ impl MuxConfig {
     }
 }
 
-#[derive(Debug)]
-enum InboundEvent {
-    Data(Bytes),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundEnd {
     Fin,
     Rst,
+    /// The stream or the whole session went away without a word from the peer.
+    Cut,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InboundEvent {
+    Data(Bytes),
+    End(InboundEnd),
+}
+
+/// Why a stream cannot take more data. Both end in an `RST`.
+#[derive(Debug, PartialEq, Eq)]
+enum InboundRefused {
+    ReaderGone,
+    OverCredit,
+}
+
+/// What the peer sent on one stream and the application has not read yet.
+///
+/// It is one run of bytes and not a list of frames, so its size is bounded by the credit of the
+/// peer, also when that sends frames of a single byte.
+struct Inbound(StdMutex<InboundState>);
+
+struct InboundState {
+    unread: BytesMut,
+    /// How many bytes the peer may still send.
+    credit: u32,
+    end: Option<InboundEnd>,
+    reader_gone: bool,
+    reader: Option<Waker>,
+}
+
+impl Inbound {
+    fn pair() -> (InboundWriter, InboundReader) {
+        let inbound = Arc::new(Self(StdMutex::new(InboundState {
+            unread: BytesMut::new(),
+            credit: INITIAL_STREAM_WINDOW,
+            end: None,
+            reader_gone: false,
+            reader: None,
+        })));
+        (InboundWriter(Arc::clone(&inbound)), InboundReader(inbound))
+    }
+
+    fn state(&self) -> MutexGuard<'_, InboundState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn finish(&self, end: InboundEnd) {
+        let mut state = self.state();
+        state.end.get_or_insert(end);
+        if let Some(reader) = state.reader.take() {
+            reader.wake();
+        }
+    }
+}
+
+/// The side of the session reader. It never waits.
+struct InboundWriter(Arc<Inbound>);
+
+impl InboundWriter {
+    fn push(&self, data: &[u8]) -> Result<(), InboundRefused> {
+        let mut state = self.0.state();
+        if state.reader_gone {
+            return Err(InboundRefused::ReaderGone);
+        }
+        if data.is_empty() || state.end.is_some() {
+            return Ok(());
+        }
+        let left = u32::try_from(data.len())
+            .ok()
+            .and_then(|len| state.credit.checked_sub(len));
+        state.credit = left.ok_or(InboundRefused::OverCredit)?;
+        state.unread.extend_from_slice(data);
+        if let Some(reader) = state.reader.take() {
+            reader.wake();
+        }
+        Ok(())
+    }
+
+    fn finish(&self, end: InboundEnd) {
+        self.0.finish(end);
+    }
+}
+
+impl Drop for InboundWriter {
+    fn drop(&mut self) {
+        self.0.finish(InboundEnd::Cut);
+    }
+}
+
+/// The side of the application.
+struct InboundReader(Arc<Inbound>);
+
+impl InboundReader {
+    /// Up to `max` unread bytes, and after the last of them how the stream ended.
+    fn poll_next(&self, cx: &mut Context<'_>, max: usize) -> Poll<InboundEvent> {
+        let mut state = self.0.state();
+        if !state.unread.is_empty() {
+            let take = state.unread.len().min(max);
+            return Poll::Ready(InboundEvent::Data(state.unread.split_to(take).freeze()));
+        }
+        if let Some(end) = state.end {
+            return Poll::Ready(InboundEvent::End(end));
+        }
+        state.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    /// Allow the peer to send `credit` more bytes. Call this before telling it so.
+    fn allow(&self, credit: u32) {
+        let mut state = self.0.state();
+        state.credit = state.credit.saturating_add(credit);
+    }
+}
+
+impl Drop for InboundReader {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.reader_gone = true;
+        state.unread = BytesMut::new();
+    }
 }
 
 struct StreamWindowState {
@@ -185,7 +304,7 @@ impl StreamWindowState {
 }
 
 struct StreamEntry {
-    inbound_tx: mpsc::Sender<InboundEvent>,
+    inbound: InboundWriter,
     window: Arc<StreamWindowState>,
     local_closed: bool,
     remote_closed: bool,
@@ -197,7 +316,8 @@ struct MuxShared {
     goaway_received: AtomicBool,
     closed_tx: watch::Sender<bool>,
     closed_notify: Notify,
-    next_stream_id: AtomicU32,
+    /// Wider than an id on the wire, so that it never wraps around.
+    next_stream_id: AtomicU64,
     max_concurrent_streams: usize,
     max_frame_payload: usize,
 }
@@ -216,7 +336,7 @@ impl MuxShared {
                 goaway_received: AtomicBool::new(false),
                 closed_tx,
                 closed_notify: Notify::new(),
-                next_stream_id: AtomicU32::new(start_id),
+                next_stream_id: AtomicU64::new(start_id),
                 max_concurrent_streams: config.effective_max_streams(),
                 max_frame_payload: config.effective_max_payload(),
             },
@@ -269,6 +389,38 @@ impl MuxShared {
             if remove {
                 map.remove(&stream_id);
             }
+        }
+    }
+
+    /// Drop a stream, so that the application sees a reset after the last bytes.
+    fn reset_stream(&self, stream_id: u32) {
+        if let Ok(mut map) = self.streams.lock() {
+            if let Some(entry) = map.remove(&stream_id) {
+                entry.inbound.finish(InboundEnd::Rst);
+                entry.window.wake();
+            }
+        }
+    }
+
+    /// The application has read everything that the peer sent on this stream.
+    fn ended(&self, stream_id: u32, end: InboundEnd) -> io::Result<()> {
+        match end {
+            InboundEnd::Fin => {
+                self.mark_remote_closed(stream_id);
+                Ok(())
+            }
+            InboundEnd::Rst => {
+                self.remove_stream(stream_id);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "multiplexed stream reset by peer",
+                ))
+            }
+            InboundEnd::Cut if self.is_closed() => Ok(()),
+            InboundEnd::Cut => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "multiplexed stream closed unexpectedly",
+            )),
         }
     }
 
@@ -345,8 +497,15 @@ impl MuxSession {
             ));
         }
 
-        let stream_id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);
-        let (in_tx, in_rx) = mpsc::channel(INBOUND_STREAM_QUEUE_CAP);
+        // An id is never used twice. A session that ran out of them has to be replaced.
+        let next_id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);
+        let stream_id = u32::try_from(next_id).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "multiplexer session has no stream ids left",
+            )
+        })?;
+        let (in_tx, in_rx) = Inbound::pair();
         let window = Arc::new(StreamWindowState::new(INITIAL_STREAM_WINDOW));
 
         {
@@ -364,7 +523,7 @@ impl MuxSession {
             map.insert(
                 stream_id,
                 StreamEntry {
-                    inbound_tx: in_tx,
+                    inbound: in_tx,
                     window: Arc::clone(&window),
                     local_closed: false,
                     remote_closed: false,
@@ -464,9 +623,8 @@ pub struct MuxStream {
     max_frame_payload: usize,
     shared: Arc<MuxShared>,
     out_tx: mpsc::Sender<MuxFrame>,
-    in_rx: Option<mpsc::Receiver<InboundEvent>>,
+    in_rx: Option<InboundReader>,
     window: Arc<StreamWindowState>,
-    read_chunk: Bytes,
     unreported_consumed: u32,
     read_eof: bool,
     write_closed: bool,
@@ -490,7 +648,7 @@ impl MuxStream {
         max_frame_payload: usize,
         shared: Arc<MuxShared>,
         out_tx: mpsc::Sender<MuxFrame>,
-        in_rx: mpsc::Receiver<InboundEvent>,
+        in_rx: InboundReader,
         window: Arc<StreamWindowState>,
     ) -> Self {
         Self {
@@ -500,7 +658,6 @@ impl MuxStream {
             out_tx,
             in_rx: Some(in_rx),
             window,
-            read_chunk: Bytes::new(),
             unreported_consumed: 0,
             read_eof: false,
             write_closed: false,
@@ -539,7 +696,6 @@ impl MuxStream {
     pub fn split(mut self) -> (MuxReadHalf, MuxWriteHalf) {
         self.handed_off = true;
         let in_rx = self.in_rx.take();
-        let read_chunk = std::mem::take(&mut self.read_chunk);
         let unreported_consumed = self.unreported_consumed;
         let read_eof = self.read_eof;
         let write_closed = self.write_closed;
@@ -549,7 +705,6 @@ impl MuxStream {
             shared: Arc::clone(&self.shared),
             out_tx: self.out_tx.clone(),
             in_rx,
-            read_chunk,
             unreported_consumed,
             eof: read_eof,
         };
@@ -567,6 +722,9 @@ impl MuxStream {
     fn dispatch_window_update(&mut self, credit: u32) {
         if credit == 0 {
             return;
+        }
+        if let Some(inbound) = &self.in_rx {
+            inbound.allow(credit);
         }
         let frame = MuxFrame::control(FrameKind::WindowUpdate, self.stream_id, credit);
         match self.out_tx.try_send(frame) {
@@ -617,50 +775,21 @@ impl AsyncRead for MuxStream {
             return Poll::Ready(Ok(()));
         }
 
-        while this.read_chunk.is_empty() {
-            let Some(ref mut rx) = this.in_rx else {
+        let Some(inbound) = &this.in_rx else {
+            this.read_eof = true;
+            return Poll::Ready(Ok(()));
+        };
+        let data = match inbound.poll_next(cx, buf.remaining()) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(InboundEvent::Data(data)) => data,
+            Poll::Ready(InboundEvent::End(end)) => {
                 this.read_eof = true;
-                return Poll::Ready(Ok(()));
-            };
-            match rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(InboundEvent::Data(bytes))) => {
-                    if !bytes.is_empty() {
-                        this.read_chunk = bytes;
-                    }
-                }
-                Poll::Ready(Some(InboundEvent::Fin)) => {
-                    this.read_eof = true;
-                    this.shared.mark_remote_closed(this.stream_id);
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Some(InboundEvent::Rst)) => {
-                    this.read_eof = true;
-                    this.shared.remove_stream(this.stream_id);
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "multiplexed stream reset by peer",
-                    )));
-                }
-                Poll::Ready(None) => {
-                    this.read_eof = true;
-                    return if this.shared.is_closed() {
-                        Poll::Ready(Ok(()))
-                    } else {
-                        Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "multiplexed stream closed unexpectedly",
-                        )))
-                    };
-                }
+                return Poll::Ready(this.shared.ended(this.stream_id, end));
             }
-        }
+        };
+        buf.put_slice(&data);
 
-        let to_copy = buf.remaining().min(this.read_chunk.len());
-        let slice = this.read_chunk.split_to(to_copy);
-        buf.put_slice(&slice);
-
-        this.unreported_consumed = this.unreported_consumed.saturating_add(to_copy as u32);
+        this.unreported_consumed = this.unreported_consumed.saturating_add(data.len() as u32);
         if this.unreported_consumed >= WINDOW_UPDATE_THRESHOLD {
             let credit = std::mem::take(&mut this.unreported_consumed);
             this.dispatch_window_update(credit);
@@ -790,8 +919,7 @@ pub struct MuxReadHalf {
     stream_id: u32,
     shared: Arc<MuxShared>,
     out_tx: mpsc::Sender<MuxFrame>,
-    in_rx: Option<mpsc::Receiver<InboundEvent>>,
-    read_chunk: Bytes,
+    in_rx: Option<InboundReader>,
     unreported_consumed: u32,
     eof: bool,
 }
@@ -806,48 +934,24 @@ impl std::fmt::Debug for MuxReadHalf {
 }
 
 impl MuxReadHalf {
-    /// Receive the next payload chunk (`Ok(None)` on clean remote `FIN`, `Err` on `RST`).
+    /// Receive the next bytes, at most [`MAX_MUX_PAYLOAD`] at once (`Ok(None)` on clean remote
+    /// `FIN`, `Err` on `RST`). Chunks do not keep the sizes in which the peer wrote them.
     pub async fn recv(&mut self) -> io::Result<Option<Bytes>> {
-        if !self.read_chunk.is_empty() {
-            let chunk = std::mem::take(&mut self.read_chunk);
-            self.account_consumed(chunk.len() as u32).await;
-            return Ok(Some(chunk));
-        }
         if self.eof {
             return Ok(None);
         }
-        let Some(ref mut rx) = self.in_rx else {
+        let Some(inbound) = &self.in_rx else {
             self.eof = true;
             return Ok(None);
         };
-        match rx.recv().await {
-            Some(InboundEvent::Data(bytes)) => {
-                self.account_consumed(bytes.len() as u32).await;
-                Ok(Some(bytes))
+        match std::future::poll_fn(|cx| inbound.poll_next(cx, MAX_MUX_PAYLOAD)).await {
+            InboundEvent::Data(data) => {
+                self.account_consumed(data.len() as u32).await;
+                Ok(Some(data))
             }
-            Some(InboundEvent::Fin) => {
+            InboundEvent::End(end) => {
                 self.eof = true;
-                self.shared.mark_remote_closed(self.stream_id);
-                Ok(None)
-            }
-            Some(InboundEvent::Rst) => {
-                self.eof = true;
-                self.shared.remove_stream(self.stream_id);
-                Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "multiplexed stream reset by peer",
-                ))
-            }
-            None => {
-                self.eof = true;
-                if self.shared.is_closed() {
-                    Ok(None)
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "multiplexed stream closed unexpectedly",
-                    ))
-                }
+                self.shared.ended(self.stream_id, end).map(|()| None)
             }
         }
     }
@@ -856,6 +960,9 @@ impl MuxReadHalf {
         self.unreported_consumed = self.unreported_consumed.saturating_add(len);
         if self.unreported_consumed >= WINDOW_UPDATE_THRESHOLD {
             let credit = std::mem::take(&mut self.unreported_consumed);
+            if let Some(inbound) = &self.in_rx {
+                inbound.allow(credit);
+            }
             let _ = self
                 .out_tx
                 .send(MuxFrame::control(
@@ -1142,7 +1249,7 @@ where
                         continue;
                     }
                     let init_win = val.clamp(4096, 4 * INITIAL_STREAM_WINDOW);
-                    let (in_tx, in_rx) = mpsc::channel(INBOUND_STREAM_QUEUE_CAP);
+                    let (in_tx, in_rx) = Inbound::pair();
                     let window = Arc::new(StreamWindowState::new(init_win));
 
                     let inserted = {
@@ -1157,7 +1264,7 @@ where
                             map.insert(
                                 stream_id,
                                 StreamEntry {
-                                    inbound_tx: in_tx,
+                                    inbound: in_tx,
                                     window: Arc::clone(&window),
                                     local_closed: false,
                                     remote_closed: false,
@@ -1207,18 +1314,19 @@ where
                     if payload_len > 0 && reader.read_exact(&mut buf).await.is_err() {
                         break;
                     }
-                    let tx_opt = r_shared
-                        .streams
-                        .lock()
-                        .ok()
-                        .and_then(|map| map.get(&stream_id).map(|e| e.inbound_tx.clone()));
-                    if let Some(tx) = tx_opt {
-                        if tx.send(InboundEvent::Data(Bytes::from(buf))).await.is_err() {
-                            r_shared.remove_stream(stream_id);
-                            let _ = r_out_tx
-                                .send(MuxFrame::control(FrameKind::Rst, stream_id, 0))
-                                .await;
+                    let pushed = match r_shared.streams.lock() {
+                        Ok(map) => map.get(&stream_id).map(|entry| entry.inbound.push(&buf)),
+                        Err(_) => break,
+                    };
+                    // The other streams go on, whatever happens to this one.
+                    if let Some(Err(refused)) = pushed {
+                        if refused == InboundRefused::OverCredit {
+                            warn!(stream_id, "mux peer ignores flow control; resetting stream");
                         }
+                        r_shared.reset_stream(stream_id);
+                        let _ = r_out_tx
+                            .send(MuxFrame::control(FrameKind::Rst, stream_id, 0))
+                            .await;
                     }
                 }
                 FrameKind::WindowUpdate => {
@@ -1249,26 +1357,13 @@ where
                     }
                 }
                 FrameKind::Fin => {
-                    let tx_opt = r_shared
-                        .streams
-                        .lock()
-                        .ok()
-                        .and_then(|map| map.get(&stream_id).map(|e| e.inbound_tx.clone()));
-                    if let Some(tx) = tx_opt {
-                        let _ = tx.send(InboundEvent::Fin).await;
+                    if let Ok(map) = r_shared.streams.lock() {
+                        if let Some(entry) = map.get(&stream_id) {
+                            entry.inbound.finish(InboundEnd::Fin);
+                        }
                     }
                 }
-                FrameKind::Rst => {
-                    let tx_opt = r_shared
-                        .streams
-                        .lock()
-                        .ok()
-                        .and_then(|mut map| map.remove(&stream_id));
-                    if let Some(entry) = tx_opt {
-                        entry.window.wake();
-                        let _ = entry.inbound_tx.try_send(InboundEvent::Rst);
-                    }
-                }
+                FrameKind::Rst => r_shared.reset_stream(stream_id),
                 FrameKind::GoAway => {
                     debug!("mux received GOAWAY from peer");
                     r_shared.goaway_received.store(true, Ordering::Release);
@@ -1526,6 +1621,113 @@ mod tests {
         assert!(srv_sess.is_closed());
         let _ = s1.shutdown().await;
         let _ = acceptor.accept().await;
+    }
+
+    fn raw_frame(kind: FrameKind, stream_id: u32, val: u32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![kind as u8];
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&val.to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn raw_open(stream_id: u32) -> Vec<u8> {
+        raw_frame(FrameKind::Open, stream_id, INITIAL_STREAM_WINDOW, &[])
+    }
+
+    fn raw_data(stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        raw_frame(FrameKind::Data, stream_id, payload.len() as u32, payload)
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_nobody_reads_does_not_stop_the_others() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let client = MuxSession::spawn_client(a, MuxConfig::default());
+        let (_server, mut acceptor) = MuxSession::spawn_server(b, MuxConfig::default());
+
+        let mut slow = client.open_stream().await.unwrap_or_else(|e| panic!("{e}"));
+        let mut slow_srv = acceptor.accept().await.unwrap_or_else(|| panic!("slow"));
+        let mut busy = client.open_stream().await.unwrap_or_else(|e| panic!("{e}"));
+        let mut busy_srv = acceptor.accept().await.unwrap_or_else(|| panic!("busy"));
+
+        // Far more small frames than any queue of frames would hold, and nobody reads them.
+        let small = 500usize;
+        for i in 0..small {
+            assert!(slow.write_all(&[i as u8]).await.is_ok());
+        }
+        // The other stream still gets through, in both directions and over several windows.
+        let payload = vec![7u8; 3 * INITIAL_STREAM_WINDOW as usize];
+        let echo = tokio::spawn(async move {
+            let mut got = vec![0u8; 3 * INITIAL_STREAM_WINDOW as usize];
+            busy_srv.read_exact(&mut got).await.ok()?;
+            busy_srv.write_all(b"done").await.ok()?;
+            Some(got.len())
+        });
+        let mut answer = [0u8; 4];
+        let exchanged = tokio::time::timeout(Duration::from_secs(5), async {
+            busy.write_all(&payload).await?;
+            busy.read_exact(&mut answer).await
+        })
+        .await;
+        assert!(matches!(exchanged, Ok(Ok(_))), "{exchanged:?}");
+        assert_eq!(&answer, b"done");
+        assert_eq!(echo.await.ok().flatten(), Some(payload.len()));
+
+        // Nothing of the slow stream was lost.
+        let mut late = vec![0u8; small];
+        assert!(slow_srv.read_exact(&mut late).await.is_ok());
+        assert!(late.iter().enumerate().all(|(i, byte)| *byte == i as u8));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_ignores_its_credit_loses_only_that_stream() {
+        let (mut peer, io) = tokio::io::duplex(1024 * 1024);
+        let (session, mut acceptor) = MuxSession::spawn_server(io, MuxConfig::default());
+        for id in [1, 3] {
+            assert!(peer.write_all(&raw_open(id)).await.is_ok());
+        }
+        let mut greedy = acceptor.accept().await.unwrap_or_else(|| panic!("1"));
+        let mut honest = acceptor.accept().await.unwrap_or_else(|| panic!("3"));
+
+        // Exactly the credit is fine, empty frames cost nothing, one more byte is too much.
+        let chunk = vec![1u8; MAX_MUX_PAYLOAD];
+        for _ in 0..INITIAL_STREAM_WINDOW as usize / MAX_MUX_PAYLOAD {
+            assert!(peer.write_all(&raw_data(1, &chunk)).await.is_ok());
+        }
+        assert!(peer.write_all(&raw_data(1, &[])).await.is_ok());
+        assert!(peer.write_all(&raw_data(1, &[2])).await.is_ok());
+        assert!(peer.write_all(&raw_data(3, b"hello")).await.is_ok());
+
+        let mut hello = [0u8; 5];
+        assert!(honest.read_exact(&mut hello).await.is_ok());
+        assert_eq!(&hello, b"hello");
+
+        let mut reset = [0u8; MUX_HEADER_LEN];
+        assert!(peer.read_exact(&mut reset).await.is_ok());
+        assert_eq!(reset.to_vec(), raw_frame(FrameKind::Rst, 1, 0, &[]));
+
+        // The application gets what was allowed, and then the error.
+        let mut got = Vec::new();
+        let err = greedy.read_to_end(&mut got).await.err().map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::ConnectionReset));
+        assert_eq!(got.len(), INITIAL_STREAM_WINDOW as usize);
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_session_without_stream_ids_says_so() {
+        let (a, _b) = tokio::io::duplex(1024);
+        let (session, _acceptor) = MuxSession::spawn_server(a, MuxConfig::default());
+        session
+            .shared
+            .next_stream_id
+            .store(u64::from(u32::MAX - 1), Ordering::Relaxed);
+        let last = session.open_stream().await.map(|s| s.stream_id());
+        assert_eq!(last.ok(), Some(u32::MAX - 1));
+        for _ in 0..2 {
+            let err = session.open_stream().await.err().map(|e| e.kind());
+            assert_eq!(err, Some(io::ErrorKind::BrokenPipe));
+        }
     }
 
     #[tokio::test]

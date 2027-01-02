@@ -293,7 +293,7 @@ Good to know:
 - `go_away` closes the session **at once**, including streams still open. Finish them first. It waits up to 10 seconds for the peer to confirm.
 - When the session ends, open streams read as finished, not as failed. If you must know that the data is complete, put a length or an end marker in your protocol.
 - `dial_mux` gives a client that only opens streams. If the server should open some too, use `MuxSession::spawn` with `MuxRole::Client` and keep the acceptor.
-- A stream that is not read, and that receives many small pieces, can hold up the others. Keep reading all of them.
+- A stream that is not read does not hold up the others. It keeps up to 64 KiB, then its sender waits.
 - `proxy_tcp_and_mux(tcp, mux)` connects a TCP socket to a stream and returns the bytes sent and received.
 
 ## Calling offline peers
