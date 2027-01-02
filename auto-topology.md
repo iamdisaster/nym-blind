@@ -81,7 +81,9 @@ What you need:
 
 - a bonded Nym node that meets the [conditions above](#how-it-works). It can be a mixnode, an entry gateway or an exit gateway,
 - about 1.1 Mbit/s of upload all the time, which is about 12 GB a day, plus the traffic that it passes on,
-- no open port and no private key of your node. The relay connects to Nym like any other client, and it can also run on a different machine.
+- no open port and no private key of your node. The relay connects to Nym like any other client.
+
+**The relay does not have to run on the same server as your Nym node.** Any machine that is always on will do. The two never talk to each other: the relay needs only the public identity key of the node, and the node needs only one line in its description. Steps 1, 2 and 5 belong to the machine of the relay, steps 3 and 4 to the server of the node. If both run on one server, they share its upload.
 
 **1. Build the relay**, and the `nym-blind` command to check it later:
 
