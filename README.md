@@ -28,7 +28,7 @@ What you can do with it:
 
 ## Status
 
-Version 1.0.0. Before you rely on it, you should know:
+Version 0.1.0-dev, not ready for production. Before you rely on it, you should know:
 
 - There is no public set of relays. You run your own, or agree on one with others.
 - A connection survives the restart of some of its relays. If all of them go down at once, it ends with an error after about 3 minutes and has to be opened again; `forward` does that by itself. See [When the peer cannot be reached](crates/transport/transport.md#when-the-peer-cannot-be-reached).
